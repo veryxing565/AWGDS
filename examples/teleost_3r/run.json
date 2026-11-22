@@ -1,0 +1,51 @@
+{
+  "software": "AWGDS",
+  "version": "0.3.2",
+  "status": "completed",
+  "mode": "example",
+  "output_layout": 3,
+  "provenance": {
+    "adi_scan_version": "0.3.1",
+    "chromosome_test_version": "0.3.2"
+  },
+  "clocks": [
+    {
+      "name": "independent",
+      "length_unit": "Myr",
+      "joint_posterior_draws": 2000000
+    },
+    {
+      "name": "autocorrelated",
+      "length_unit": "Myr",
+      "joint_posterior_draws": 2000000
+    }
+  ],
+  "adi": {
+    "branches": 8,
+    "branches_with_finite_adi": 8,
+    "family_count": 12992,
+    "clock_names": [
+      "independent",
+      "autocorrelated"
+    ],
+    "bootstrap_replicates": 12000,
+    "seed": 410611,
+    "adi_min": 0.004839503360890301,
+    "adi_max": 0.6580851586031743,
+    "q1": 0.13404618310769922,
+    "q3": 0.31857392893810005,
+    "iqr": 0.18452774583040082,
+    "upper_fence": 0.5953655476837012,
+    "upper_fence_percent": 90.39877105708253,
+    "recommended": [
+      "N2"
+    ],
+    "rule": "Recommend when unrounded ADI > Q3 + 1.5 * (Q3 - Q1), linear quantiles."
+  },
+  "outputs": {
+    "branch_summary": "summary.tsv",
+    "retained_duplication_density": "adi/retained_duplication_density.tsv",
+    "chromosome_tests": "chromosome_tests",
+    "species_tree": "work/trees/species_tree.nwk"
+  }
+}

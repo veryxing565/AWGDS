@@ -5,8 +5,40 @@ import csv
 from .io import InputError, open_text, tsv_writer
 
 
+OUTPUT_LAYOUT = 3
+ADI_TABLES = {
+    "orthogroups": "orthogroups.tsv",
+    "species_pairs": "orthogroup_species_pairs.tsv.gz",
+    "density": "retained_duplication_density.tsv",
+}
+CHROMOSOME_TABLES = {
+    "selection": "species_selection.tsv",
+    "chromosomes": "chromosomes.tsv",
+    "tests": "ingroup_outgroup_tests.tsv",
+    "links": "chromosome_correspondences.tsv.gz",
+    "shared": "shared_chromosome_correspondences.tsv",
+    "references": "outgroup_summary.tsv",
+    "local": "local_collinearity.tsv",
+    "matched": "matched_orthogroups.tsv",
+}
+OLD_CHROMOSOME_TABLES = {
+    "selection": "selection.tsv",
+    "chromosomes": "chromosomes.tsv",
+    "tests": "target_reference.tsv",
+    "links": "chromosome_links.tsv.gz",
+    "shared": "shared_linkage.tsv",
+    "references": "reference_summary.tsv",
+    "local": "local_chains.tsv",
+    "matched": "matched_families.tsv",
+}
+
+
 class RunPaths:
-    def __init__(self, root, legacy=False):
+    def __init__(self, root, layout=OUTPUT_LAYOUT):
+        if layout not in (1, 2, OUTPUT_LAYOUT):
+            raise InputError(f"{root}: unsupported AWGDS output layout {layout!r}.")
+        legacy = layout == 1
+        self.layout = layout
         self.root = root
         self.summary = root / "summary.tsv"
         self.manifest = root / "run.json"
@@ -17,11 +49,31 @@ class RunPaths:
         self.trees = root if legacy else self.work / "trees"
         self.similarity = self.work / "similarity"
         self.branches = root if legacy else self.work / "branches"
-        self.adi = self.work / "adi"
-        self.evidence = self.work / "evidence"
+        self.adi = (root if layout == OUTPUT_LAYOUT else self.work) / "adi"
+        self.evidence = root / "chromosome_tests" if layout == OUTPUT_LAYOUT else self.work / "evidence"
         self.pairs = self.branches / "pairs"
         self.species_tree = self.trees / "species_tree.nwk"
         self.input_files = self.inputs / "input_files.tsv"
+
+    @classmethod
+    def from_manifest(cls, root, manifest):
+        return cls(root, manifest.get("output_layout", 1))
+
+    def chromosome_table(self, name):
+        tables = CHROMOSOME_TABLES if self.layout == OUTPUT_LAYOUT else OLD_CHROMOSOME_TABLES
+        return self.evidence / tables[name]
+
+    def result_paths(self):
+        indicators = {
+            "branch_summary": self.summary,
+            "retained_duplication_density": self.adi / ADI_TABLES["density"],
+            "chromosome_tests": self.evidence,
+            "gene_pairs": self.pairs,
+            "species_tree": self.species_tree,
+            "run_log": self.logs / "run.log",
+        }
+        return {kind: path.relative_to(self.root).as_posix()
+                for kind, path in indicators.items() if path.exists()}
 
 
 WGD_FIELDS = (
@@ -30,6 +82,7 @@ WGD_FIELDS = (
     "shared_reference_chromosomes", "testable_reference_chromosomes", "shared_chromosome_fraction",
     "two_sided_references", "left_eligible_targets", "right_eligible_targets",
     "local_check", "local_matches", "positive_pairs", "local_target_pairs",
+    "macro_status", "ancestor_nodes", "distinct_reference_chromosomes",
 )
 
 

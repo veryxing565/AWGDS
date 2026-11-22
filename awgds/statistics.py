@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .io import InputError, LOG, open_text, tsv_writer
+from .report import ADI_TABLES
 
 
 def bootstrap_counts(matrix, replicates, rng):
@@ -74,7 +75,7 @@ def assess(matrix, tree, clocks, bootstrap, seed, folder):
                      "density_low95","density_high95","global_background","neighbor_background",
                      "global_ratio","neighbor_ratio","direct_neighbors","two_step_neighbors_used")
     unit = f"families_per_1000_per_{clocks[0].unit}"
-    with open_text(folder/"clock_densities.tsv", "w") as f:
+    with open_text(folder / ADI_TABLES["density"], "w") as f:
         per_clock = tsv_writer(f, clock_columns)
         for b in names:
             i = b_index[b]

@@ -18,14 +18,16 @@ from Bio.Data import CodonTable
 from threadpoolctl import threadpool_limits
 
 from . import __version__
-from .dating import load_calibrations, record_diagnostics, run_dating, topology
+from .cli_help import CommandParser
+from .dating import (DEFAULT_MCMC_BURNIN, DEFAULT_MCMC_MAX_RETRIES, DEFAULT_MCMC_RHAT, DEFAULT_MCMC_SAMPLES,
+                     load_calibrations, record_diagnostics, run_dating, topology)
 from .io import (InputError, LOG, Runner, as_json, executable, genomes_and_annotations,
                  open_text, read_table, same_names, tsv_writer)
 from .orthology import GeneResolver, OrthoResults, load_gene_map
 from .pairs import collect_needed, extract_pairs, prepare_events
 from .phylogeny import SpeciesTree, UNIT_TO_MYR, fixed_time_clock, parse_tree_file, posterior_time_clock, tip_names
 from .proteins import extract
-from .report import RunPaths, read_scores, write_summary
+from .report import ADI_TABLES, RunPaths, read_scores, write_summary
 from .similarity import read_chromosome_info, read_replicon_map, run_diamond, trusted_hits, write_hits
 from .statistics import assess
 from .wgd import run_validation
@@ -85,19 +87,19 @@ def chromosome_arguments(p, standalone=False):
 
 
 def wgd_arguments(p):
-    wgd = p.add_argument_group("WGD validation of ADI recommendations")
+    wgd = p.add_argument_group("Chromosome tests on ADI candidate branches")
     wgd.add_argument("--wgd-permutations", type=integer(1), default=1999, metavar="N",
-                     help="permutations per target/reference comparison (default: 1999)")
+                     help="permutations per ingroup/outgroup comparison (default: 1999)")
     wgd.add_argument("--wgd-alpha", type=real(0, 1, True), default=.05, metavar="P",
                      help="strict cutoff for within-comparison max-adjusted P (default: 0.05)")
     wgd.add_argument("--wgd-min-anchor-families", type=integer(2), default=20, metavar="N",
-                     help="minimum anchored orthogroups per target/reference test (default: 20)")
+                     help="minimum anchored orthogroups per ingroup/outgroup test (default: 20)")
     wgd.add_argument("--wgd-min-link-families", type=real(0, strict=True), default=5., metavar="N",
-                     help="minimum sum of orthogroup weights per chromosome link (default: 5)")
+                     help="minimum observed orthogroup weight per chromosome correspondence (default: 5)")
     wgd.add_argument("--wgd-min-shared-events", type=integer(1), default=3, metavar="N",
-                     help="minimum common, consistently oriented events across daughter sides (default: 3)")
+                     help="minimum shared duplication events with consistent A/B correspondence (default: 3)")
     wgd.add_argument("--wgd-min-shared-chromosomes", type=integer(2), default=2, metavar="N",
-                     help="minimum reference chromosomes with matching links across daughter sides (default: 2)")
+                     help="minimum reference chromosomes with correspondences shared across both sides (default: 2)")
     wgd.add_argument("--wgd-min-placed-fraction", type=real(0, 1), default=.5, metavar="FRAC",
                      help="minimum fraction of coding loci on assigned chromosomes (default: 0.5)")
     wgd.add_argument("--wgd-max-references", type=integer(0), default=4, metavar="N",
@@ -107,21 +109,29 @@ def wgd_arguments(p):
     wgd.add_argument("--wgd-exclude-outgroup", action="append", default=[], metavar="SPECIES",
                      help="exclude a particular species from use as an outgroup; may be repeated")
     wgd.add_argument("--wgd-local", choices=("fallback", "always", "off"), default="fallback",
-                     help="when to check shared ordered local chains (default: fallback)")
+                     help="when to check local collinearity between both sides of a candidate branch (default: fallback)")
     wgd.add_argument("--wgd-local-gap", type=integer(0), default=25, metavar="N",
                      help="maximum intervening annotated coding loci in a local chain step (default: 25)")
     wgd.add_argument("--wgd-local-min-chain", type=integer(2), default=5, metavar="N",
-                     help="minimum distinct families in each local chain (default: 5)")
+                     help="minimum distinct orthogroups in each local collinearity chain (default: 5)")
     wgd.add_argument("--wgd-matched-draws", type=integer(0), default=0, metavar="N",
-                     help="optional family-count-matched resamples for cases shared between branches (default: 0)")
+                     help="orthogroup-count-matched resamples for comparisons shared between branches (default: 0)")
     wgd.add_argument("--wgd-matched-permutations", type=integer(1), default=499, metavar="N",
                      help="permutations per family-count-matched resample (default: 499)")
 
 
 def parser():
-    p = argparse.ArgumentParser(
-        prog="awgds", description="Ancient Whole-Genome Duplication Search. Rank branches by duplication enrichment.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+    p = CommandParser(
+        prog="awgds", usage="%(prog)s GENOMES GFFS -o DIR [options]",
+        description="Ancient Whole-Genome Duplication Search. Screen internal branches with ADI "
+                    "and test shared chromosome correspondences.",
+        examples=(
+            "awgds genomes/ annotations/ -o results/ --chromosome-info chromosomes.txt",
+            "awgds genomes/ annotations/ -o dated_run/ --orthofinder-results Results_Example/ \\",
+            "      --chromosome-info chromosomes.txt --divergence-times divergence_times.txt",
+            "awgds validate dated_run/ -o revalidated/",
+            "awgds plot dated_run/",
+        ),
         epilog="""Input naming
   Genome: Species_A.softmasked.fna    GFF3: Species_A.longest.gff3.gz
   First dot ends the case-sensitive species key: Species_A. Keys use letters,
@@ -133,26 +143,22 @@ def parser():
   Time-tree tips must match these keys. Extra time-tree tips are pruned by clade.
   Use assemblies and annotations from the same releases as the OrthoFinder proteins.
 
-Examples
-  awgds genomes annotations -o awgds_run --threads 24
-  awgds genomes annotations -o reuse --orthofinder-results Results_Nov09
-  awgds genomes annotations -o dated --orthofinder-results Results_Nov09
-        --time-tree ir=clock2/FigTree.tre --time-tree ar=clock3/FigTree.tre --time-unit 100Myr
-  awgds genomes annotations -o calibrated --divergence-times divergence_times.txt
-  awgds genomes annotations -o scan --chromosome-info chromosomes.txt
-  awgds validate previous_run -o revalidation --chromosome-info chromosomes.txt
-
-Open summary.tsv for ADI ranks and WGD evidence together. Gene pairs are
-in work/branches/pairs/. See work/trees/ for retained trees, logs/run.log
-for the run log and README.md for formats. If no chromosome file is
-supplied, all input FASTA sequences are assumed to be chromosomes.
+Results
+  summary.tsv ranks branches by ADI and reports their chromosome test status.
+  adi/ records retained duplication density and the underlying orthogroups.
+  chromosome_tests/ records ingroup–outgroup tests and shared correspondences.
+  work/branches/pairs/ stores reusable A/B gene pairs. logs/run.log tracks the run.
+  Run awgds validate -h or awgds plot -h for subcommand options.
 """)
-    p.add_argument("genomes", type=Path, metavar="GENOMES", help="genome FASTA directory")
-    p.add_argument("annotations", type=Path, metavar="GFFS", help="matching CDS GFF3 directory")
-    p.add_argument("-o", "--outdir", type=Path, required=True, metavar="DIR", help="new or empty output directory")
-    p.add_argument("-t", "--threads", type=integer(1), default=default_threads(),
-                   help="maximum threads for a parallel stage (default: up to 8)")
-    p.add_argument("--version", action="version", version=f"AWGDS {__version__}")
+    required = p.add_argument_group("Required inputs and output")
+    required.add_argument("genomes", type=Path, metavar="GENOMES", help="genome FASTA directory")
+    required.add_argument("annotations", type=Path, metavar="GFFS", help="matching CDS GFF3 directory")
+    required.add_argument("-o", "--outdir", type=Path, required=True, metavar="DIR",
+                          help="new or empty directory for summary.tsv and the supporting results")
+    general = p.general_options()
+    general.add_argument("-t", "--threads", type=integer(1), default=default_threads(),
+                         help="maximum threads for a parallel stage (default: up to 8)")
+    chromosome_arguments(p)
 
     inputs = p.add_argument_group("OrthoFinder and protein extraction")
     inputs.add_argument("--orthofinder-results", type=Path, metavar="DIR", help="reuse a complete Results_* folder")
@@ -176,7 +182,7 @@ supplied, all input FASTA sequences are assumed to be chromosomes.
     inputs.add_argument("--allow-unmapped-genes", action="store_true",
                         help="permit missing GFF gene IDs; pairs still must pass all enabled filters")
 
-    flt = p.add_argument_group("Candidate filters and family panel")
+    flt = p.add_argument_group("Gene-pair screening and orthogroup set")
     flt.add_argument("--same-og", action=argparse.BooleanOptionalAction, default=True,
                      help="require agreement with the event's OrthoFinder orthogroup (default: on)")
     flt.add_argument("--cross-replicon", action=argparse.BooleanOptionalAction, default=True,
@@ -222,34 +228,45 @@ supplied, all input FASTA sequences are assumed to be chromosomes.
     dating.add_argument("--dating-model", default="LG+F+G4", metavar="MODEL", help="IQ-TREE protein model (default: LG+F+G4)")
     dating.add_argument("--dating-clock", choices=("both", "independent", "autocorrelated"), default="both",
                         help="MCMCtree rate model when calibrating (default: both, with two chains per model)")
-    dating.add_argument("--mcmc-burnin", type=integer(0), default=100000, metavar="N", help="burn-in per chain (default: 100000)")
-    dating.add_argument("--mcmc-samples", type=integer(4), default=18000, metavar="N", help="posterior draws per chain (default: 18000)")
+    dating.add_argument("--mcmc-burnin", type=integer(0), default=DEFAULT_MCMC_BURNIN, metavar="N",
+                        help="initial burn-in iterations per chain (default: %(default)s)")
+    dating.add_argument("--mcmc-samples", type=integer(4), default=DEFAULT_MCMC_SAMPLES, metavar="N",
+                        help="initial posterior draws per chain (default: %(default)s)")
     dating.add_argument("--mcmc-sample-every", type=integer(1), default=20, metavar="N", help="MCMC sampling interval (default: 20)")
+    dating.add_argument("--mcmc-max-rhat", type=real(1), default=DEFAULT_MCMC_RHAT, metavar="R",
+                        help="maximum split R-hat for internally dated node ages and branch durations (default: %(default)s)")
+    dating.add_argument("--mcmc-max-retries", type=integer(0), default=DEFAULT_MCMC_MAX_RETRIES, metavar="N",
+                        help="maximum sampling retries per clock, doubling burn-in and draws (default: %(default)s)")
     dating.add_argument("--iqtree", default="iqtree3", metavar="EXE", help="IQ-TREE 3 executable with --dating mcmctree")
     dating.add_argument("--mafft", default="mafft", metavar="EXE", help="MAFFT executable for single-copy protein alignments")
     dating.add_argument("--mcmctree", default="mcmctree", metavar="EXE", help="PAML MCMCtree executable")
 
-    stats = p.add_argument_group("ADI calculations")
+    stats = p.add_argument_group("Abnormal Duplication Index (ADI)")
     stats.add_argument("--bootstrap", type=integer(20), default=12000, metavar="N", help="family bootstrap replicates (default: 12000)")
     stats.add_argument("--seed", type=integer(0), default=410611, metavar="N", help="random seed (default: 410611)")
-    p.add_argument("--wgd-validation", action=argparse.BooleanOptionalAction, default=True,
-                   help="validate ADI-recommended branches with chromosome evidence (default: on)")
-    chromosome_arguments(p)
+    general.add_argument("--wgd-validation", action=argparse.BooleanOptionalAction, default=True,
+                         help="run chromosome tests on ADI candidate branches (default: on)")
     wgd_arguments(p)
     return p
 
 
 def validation_parser():
-    p = argparse.ArgumentParser(prog="awgds validate",
-        description="Validate recommended branches from a saved AWGDS run without repeating the candidate search.")
-    p.add_argument("run", type=Path, metavar="RUN", help="full AWGDS output with summary.tsv and saved branch pairs")
-    p.add_argument("-o", "--outdir", type=Path, required=True, metavar="DIR", help="new or empty validation directory")
-    p.add_argument("--genomes", type=Path, metavar="DIR", help="override the saved genome paths")
-    p.add_argument("--annotations", type=Path, metavar="DIR", help="override the saved GFF paths")
-    p.add_argument("--orthofinder-results", type=Path, metavar="DIR", help="override the saved OrthoFinder location")
-    p.add_argument("--gene-id-map", type=Path, metavar="TSV", help="override the saved GFF ID map")
-    p.add_argument("--seed", type=integer(0), default=None, metavar="N", help="random seed (default: original run's seed)")
-    p.add_argument("-t", "--threads", type=integer(1), default=default_threads(), help="parallel comparisons (default: up to 8)")
+    p = CommandParser(prog="awgds validate", usage="%(prog)s RUN -o DIR [options]",
+        description="Run chromosome tests on the ADI candidate branches from a saved full run.",
+        examples=("awgds validate results/ -o revalidated/",
+                  "awgds validate results/ -o revalidated/ --chromosome-info chromosomes.txt --threads 16"))
+    required = p.add_argument_group("Required input and output")
+    required.add_argument("run", type=Path, metavar="RUN", help="full AWGDS output with summary.tsv and saved gene pairs")
+    required.add_argument("-o", "--outdir", type=Path, required=True, metavar="DIR",
+                          help="new or empty directory for summary.tsv and chromosome_tests/")
+    general = p.general_options()
+    general.add_argument("--seed", type=integer(0), default=None, metavar="N", help="random seed (default: original run's seed)")
+    general.add_argument("-t", "--threads", type=integer(1), default=default_threads(), help="parallel comparisons (default: up to 8)")
+    inputs = p.add_argument_group("Replacement inputs")
+    inputs.add_argument("--genomes", type=Path, metavar="DIR", help="override the saved genome paths")
+    inputs.add_argument("--annotations", type=Path, metavar="DIR", help="override the saved GFF paths")
+    inputs.add_argument("--orthofinder-results", type=Path, metavar="DIR", help="override the saved OrthoFinder location")
+    inputs.add_argument("--gene-id-map", type=Path, metavar="TSV", help="override the saved GFF ID map")
     chromosome_arguments(p, standalone=True)
     wgd_arguments(p)
     return p
@@ -373,7 +390,7 @@ def read_clocks(tree, configs, paths, manifest):
                     with trace.open("rb") as src, gzip.open(saved, "wb", compresslevel=5) as dst:
                         shutil.copyfileobj(src, dst)
                 saved_traces.append(saved.relative_to(paths.root).as_posix())
-            record_diagnostics(archive / "diagnostics.tsv", name, draws, nodes)
+            record_diagnostics(archive / "diagnostics.tsv", tree, clock, draws, nodes)
         else:
             clock = fixed_time_clock(tree, source, unit, name)
         manifest.setdefault("preserved_clock_inputs", {})[name] = {
@@ -418,7 +435,7 @@ def write_metadata(paths, tree, metrics, stages, families):
                                 "no_within_species_pair", "no_daughter_coverage", "potential_events",
                                 "potential_adi_events", "passing_events", "passing_gene_pairs",
                                 "adi_events", "adi_gene_pairs")]))
-    with open_text(paths.adi / "families.tsv", "w") as f:
+    with open_text(paths.adi / ADI_TABLES["orthogroups"], "w") as f:
         tsv_writer(f, ("orthogroup",)).writerows((og,) for og in families)
     with open_text(paths.branches / "branch_taxa.tsv", "w") as f:
         out = tsv_writer(f, ("node", "parent", "left_species", "right_species"))
@@ -434,7 +451,7 @@ def step(paths, manifest, phase, index, total, message):
 
 def run_wgd(pair_dir, paths, nodes, tree, groups, genomes, aliases, mapping, opts, source, manifest):
     if nodes:
-        results = run_validation(pair_dir, paths.evidence, nodes, tree, groups, genomes, aliases, mapping, opts)
+        results = run_validation(pair_dir, paths, nodes, tree, groups, genomes, aliases, mapping, opts)
     else:
         LOG.info("No branches met the ADI recommendation threshold")
         results = {}
@@ -540,7 +557,7 @@ def workflow(opts, configs, paths, runner, manifest):
             LOG.warning("No DIAMOND pairs passed. Inspect the inputs and filters if you expected candidates.")
     paths.adi.mkdir(parents=True)
     matrix, metrics = extract_pairs(events, families, tree, hits, replicons, paths.pairs,
-                                    paths.adi / "family_species_pairs.tsv.gz", opts, stages)
+                                    paths.adi / ADI_TABLES["species_pairs"], opts, stages)
     write_metadata(paths, tree, metrics, stages, families)
     if resolver.unmapped:
         with open_text(paths.inputs / "unmapped_genes.tsv", "w") as f:
@@ -583,7 +600,7 @@ def validation_arguments(opts):
     if previous.get("status") != "completed" and previous.get("phase") not in {"wgd_validation", "reporting"}:
         raise InputError(f"{opts.run}: the ADI phase must finish before validation.")
     old_config = previous.get("configuration", {})
-    source_paths = RunPaths(opts.run, legacy=previous.get("output_layout") != 2)
+    source_paths = RunPaths.from_manifest(opts.run, previous)
 
     def saved_input(key):
         relative = previous.get("preserved_inputs", {}).get(key)
@@ -675,6 +692,9 @@ def validate_existing(opts, source, previous, paths, manifest):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "plot":
+        from .plotting import plot_main
+        return plot_main(argv[1:])
     validation_only = bool(argv and argv[0] == "validate")
     opts = validation_parser().parse_args(argv[1:]) if validation_only else parser().parse_args(argv)
     handlers = []
@@ -696,7 +716,7 @@ def main(argv=None):
             LOG.addHandler(handler)
         runner = None if validation_only else Runner(paths.logs / "tools")
         manifest = {"software": "AWGDS", "version": __version__, "status": "running",
-                    "output_layout": 2, "mode": "validate" if validation_only else "scan",
+                    "output_layout": paths.layout, "mode": "validate" if validation_only else "scan",
                     "configuration": vars(opts), "commands": runner.commands if runner else []}
         if validation_only:
             manifest["source_run"] = opts.run
@@ -710,19 +730,21 @@ def main(argv=None):
         manifest["status"] = "completed"
         manifest["phase"] = "completed"
         manifest["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        manifest["outputs"] = paths.result_paths()
         as_json(paths.manifest, manifest)
         adi = manifest["adi"]
         LOG.info("Completed in %.1f s | %d ranked branches | %d recommended | %d validated",
                  manifest["elapsed_seconds"], adi["branches"], len(adi["recommended"]),
                  manifest.get("wgd", {}).get("examined_branches", 0))
-        LOG.info("Final summary  %s", paths.summary)
+        LOG.info("Branch summary  %s", paths.summary)
         if validation_only:
             LOG.info("Source pairs   %s", configs[0].pairs)
         else:
             LOG.info("Branch pairs   %s", paths.pairs)
             LOG.info("Species trees  %s", paths.trees)
+            LOG.info("ADI tables     %s", paths.adi)
         if paths.evidence.is_dir():
-            LOG.info("WGD evidence   %s", paths.evidence)
+            LOG.info("Chromosome tests  %s", paths.evidence)
         LOG.info("Run metadata   %s", paths.manifest)
         LOG.info("Run log        %s", log_file)
         return 0

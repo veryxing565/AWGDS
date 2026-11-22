@@ -1,0 +1,6 @@
+#NEXUS
+BEGIN TREES;
+
+	UTREE 1 = ((Amia_ocellicauda: 2.865534, Lepisosteus_oculatus: 2.865534) [&95%HPD={2.7228, 3.0844}]: 0.276031, (((Anguilla_rostrata: 1.770887, Megalops_cyprinoides: 1.770887) [&95%HPD={1.62979, 1.91823}]: 0.582847, (Paramormyrops_kingsleyae: 1.645890, Scleropages_formosus: 1.645890) [&95%HPD={1.36558, 1.90916}]: 0.707843) [&95%HPD={2.10459, 2.58811}]: 0.213209, ((Clupea_harengus: 1.937398, Danio_rerio: 1.937398) [&95%HPD={1.82463, 2.11301}]: 0.286062, (Gasterosteus_aculeatus: 1.069786, Oryzias_latipes: 1.069786) [&95%HPD={0.984979, 1.15241}]: 1.153673) [&95%HPD={2.01366, 2.44223}]: 0.343483) [&95%HPD={2.3903, 2.7077}]: 0.574623) [&95%HPD={2.93421, 3.29255}];
+
+END;

@@ -1,0 +1,3 @@
+clock	attempt	burnin_per_chain	sample_every	samples_per_chain	max_rhat	failed_checks	status	chain_1	chain_2	diagnostics
+independent	1	1000000	20	1000000	1.05	0	passed	clock2_chain1	clock2_chain2	independent_attempt1_diagnostics.tsv
+autocorrelated	1	1000000	20	1000000	1.05	0	passed	clock3_chain1	clock3_chain2	autocorrelated_attempt1_diagnostics.tsv

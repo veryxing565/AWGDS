@@ -16,23 +16,26 @@ from awgds.wgd_linkage import linkage_test, phase_agreement, rng_for
 from fixture import CLADES, LABELLED, SPECIES, write
 
 
-def data(root):
+def data(root, nested=False, distinct=False):
     names = [f"chr{i}" for i in range(1, 7)]
     sequences = {s: {c: [] for c in names} for s in SPECIES}
     annotations = {s: [] for s in SPECIES}
     membership, counts, events = [], [], []
-    background = [node for node in CLADES if node != "N2"]
-    for i in range(54 + 4 * len(background)):
+    focal_nodes = ["N2", "N1"] if nested else ["N2"]
+    focal_families = [(node, False) for node in focal_nodes for _ in range(54)]
+    if distinct:
+        focal_families.extend(("N2", True) for _ in range(45))
+    families = focal_families + [(node, False) for node in CLADES if node not in focal_nodes for _ in range(4)]
+    for i, (node, shifted) in enumerate(families):
         family = f"OG{i:07d}"
-        focal = i < 54
-        node = "N2" if focal else background[(i - 54)//4]
         source = i % 3
+        other = (source + 1) % 3 if shifted else source
         per_species = {s: [] for s in SPECIES}
         a_ids, b_ids = [], []
         for s in SPECIES:
             ingroup = s in CLADES[node]
-            ca, cb = names[source], names[source + 3]
-            if focal and s == "Taxon_B":
+            ca, cb = names[source], names[other + 3]
+            if node == "N2" and s == "Taxon_B":
                 ca, cb = cb, ca
             for copy, chromosome in (("a", ca), ("b", cb)):
                 if copy == "b" and not ingroup:
@@ -114,7 +117,11 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("[1/6]", events)
         self.assertIn("[6/6]", events)
         self.assertIn(str(self.run_dir / "summary.tsv"), events)
-        links = table(self.run_dir / "work/evidence/shared_linkage.tsv")
+        metadata = json.loads((self.run_dir / "run.json").read_text())
+        self.assertEqual(metadata["output_layout"], 3)
+        self.assertEqual(metadata["outputs"]["chromosome_tests"], "chromosome_tests")
+        self.assertTrue((self.run_dir / metadata["outputs"]["retained_duplication_density"]).is_file())
+        links = table(self.run_dir / "chromosome_tests/shared_chromosome_correspondences.tsv")
         self.assertEqual(len(links), 6)
         self.assertEqual({x["phase_consistent_families"] for x in links}, {"18"})
         self.assertEqual({x["swap_target_chromosomes"] for x in links}, {"1"})
@@ -131,7 +138,7 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(result["wgd_status"], "insufficient_data")
         self.assertEqual(result["wgd_local_check"], "local_signal_detected")
         self.assertEqual(result["wgd_local_target_pairs"], "Taxon_A|Taxon_B")
-        local, = table(out / "work/evidence/local_chains.tsv")
+        local, = table(out / "chromosome_tests/local_collinearity.tsv")
         self.assertEqual(local["node"], "N2")
         self.assertEqual(local["ordered_same_copy_events"], "18")
         self.assertEqual(local["copy_segments_swapped"], "1")
@@ -151,7 +158,7 @@ class ValidationTests(unittest.TestCase):
         result, = [x for x in table(out / "summary.tsv") if x["recommended"] == "yes"]
         self.assertEqual(result["wgd_status"], "insufficient_data")
         self.assertEqual(result["wgd_right_eligible_targets"], "0")
-        inventory = {x["species"]: x for x in table(out / "work/evidence/selection.tsv")}
+        inventory = {x["species"]: x for x in table(out / "chromosome_tests/species_selection.tsv")}
         self.assertEqual(inventory["Taxon_B"]["reason"], "fewer_than_two_annotated_chromosomes")
         self.assertEqual(inventory["Taxon_B"]["chromosomes_with_genes"], "0")
 
@@ -185,6 +192,54 @@ class ValidationTests(unittest.TestCase):
         result, = [r for r in table(out / "summary.tsv") if r["recommended"] == "yes"]
         self.assertEqual(result["wgd_status"], "shared_macrosynteny")
         self.assertTrue((self.run_dir / "work/inputs/chromosome_info.txt").is_file())
+
+    def prepare_nested_candidates(self, distinct=False):
+        self.results = data(self.root, nested=True, distinct=distinct)
+        self.scan("--no-wgd-validation")
+        summary = self.run_dir / "summary.tsv"
+        scores = table(summary)
+        # Supply both branches to test validation independently of the small
+        # fixture's ADI cutoff. Put the descendant first in the saved summary.
+        scores.sort(key=lambda row: row["node"] != "N2")
+        with summary.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, tuple(scores[0]), delimiter="\t")
+            writer.writeheader()
+            for row in scores:
+                row["recommended"] = "yes" if row["node"] in {"N1", "N2"} else "no"
+                writer.writerow(row)
+
+    def test_ancestor_signal_is_not_counted_twice(self):
+        self.prepare_nested_candidates()
+        for max_references, expected in ((2, "ancestral_macrosynteny"), (1, "unresolved_nested_signal")):
+            with self.subTest(max_references=max_references):
+                out = self.root / f"nested_{max_references}"
+                self.awgds("validate", self.run_dir, "-o", out, "--wgd-permutations", 99,
+                           "--wgd-max-references", max_references)
+                scores = {row["node"]: row for row in table(out / "summary.tsv")}
+                self.assertEqual(next(iter(scores)), "N2")
+                self.assertEqual(scores["N1"]["wgd_status"], "shared_macrosynteny")
+                self.assertEqual(scores["N2"]["wgd_macro_status"], "shared_macrosynteny")
+                self.assertEqual(scores["N2"]["wgd_status"], expected)
+                self.assertEqual(scores["N2"]["wgd_ancestor_nodes"], "N1")
+                self.assertEqual(scores["N2"]["wgd_distinct_reference_chromosomes"], "0")
+                overlaps = [row["reference_chromosomes_shared_with_ancestors"]
+                            for row in table(out / "chromosome_tests/outgroup_summary.tsv") if row["node"] == "N2"]
+                self.assertEqual([value for value in overlaps if value],
+                                 ["N1=chr1,chr2,chr3"] if max_references == 2 else [])
+
+    def test_distinct_links_can_support_a_second_event(self):
+        self.prepare_nested_candidates(distinct=True)
+        out = self.root / "distinct"
+        self.awgds("validate", self.run_dir, "-o", out, "--wgd-permutations", 499, "--wgd-max-references", 2)
+        scores = {row["node"]: row for row in table(out / "summary.tsv")}
+        self.assertEqual(scores["N1"]["wgd_status"], "shared_macrosynteny")
+        self.assertEqual(scores["N2"]["wgd_status"], "shared_macrosynteny")
+        self.assertEqual(scores["N2"]["wgd_ancestor_nodes"], "N1")
+        self.assertEqual(scores["N2"]["wgd_distinct_reference_chromosomes"], "3")
+        comparable = [row for row in table(out / "chromosome_tests/shared_chromosome_correspondences.tsv")
+                      if row["node"] == "N2" and row["reference"] == "Taxon_E"]
+        self.assertEqual(len(comparable), 3)
+        self.assertEqual({row["phase_consistent_families"] for row in comparable}, {"18"})
 
     def test_each_family_counts_one_even_with_ambiguous_pairs(self):
         families = {f"g{i}" for i in range(40)}

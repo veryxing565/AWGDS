@@ -1,0 +1,17 @@
+node	reference	target	daughter_side	status	anchored_families	reference_chromosomes	target_chromosome_pairs	significant_links
+N2	Lepisosteus_oculatus	Anguilla_rostrata	left	tested	1620	29	101	32
+N2	Lepisosteus_oculatus	Megalops_cyprinoides	left	tested	1837	29	89	32
+N2	Lepisosteus_oculatus	Paramormyrops_kingsleyae	left	tested	1335	29	107	27
+N2	Lepisosteus_oculatus	Scleropages_formosus	left	tested	1462	29	113	28
+N2	Lepisosteus_oculatus	Clupea_harengus	right	tested	1548	29	141	29
+N2	Lepisosteus_oculatus	Danio_rerio	right	tested	1609	29	176	20
+N2	Lepisosteus_oculatus	Gasterosteus_aculeatus	right	tested	1499	29	198	31
+N2	Lepisosteus_oculatus	Oryzias_latipes	right	tested	1466	29	125	32
+N2	Amia_ocellicauda	Anguilla_rostrata	left	tested	1607	23	73	34
+N2	Amia_ocellicauda	Megalops_cyprinoides	left	tested	1824	23	89	34
+N2	Amia_ocellicauda	Paramormyrops_kingsleyae	left	tested	1325	23	230	26
+N2	Amia_ocellicauda	Scleropages_formosus	left	tested	1455	23	128	29
+N2	Amia_ocellicauda	Clupea_harengus	right	tested	1534	23	181	29
+N2	Amia_ocellicauda	Danio_rerio	right	tested	1589	23	273	20
+N2	Amia_ocellicauda	Gasterosteus_aculeatus	right	tested	1475	23	126	26
+N2	Amia_ocellicauda	Oryzias_latipes	right	tested	1444	23	213	26

@@ -8,9 +8,12 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from Bio.Seq import Seq
+import numpy as np
 
+from awgds.cli import main
 from awgds.dating import load_calibrations, topology
 from awgds.io import InputError
 from awgds.phylogeny import SpeciesTree, fixed_time_clock, posterior_time_clock, read_newick
@@ -127,6 +130,55 @@ class WorkflowTests(unittest.TestCase):
         with_root = load_calibrations(tree, self.root / "divergence.txt", point_width=.25, root_max=50)
         self.assertEqual((with_root["N2"].lower, with_root["N2"].upper), (7.5, 12.5))
         self.assertEqual((with_root["N0"].lower, with_root["N0"].upper), (None, 50))
+
+    def test_automatic_dating_retries_before_adi(self):
+        numbered = ("(((1_Taxon_A,2_Taxon_B)11,(3_Taxon_C,4_Taxon_D)12)10,"
+                    "((5_Taxon_E,6_Taxon_F)14,(7_Taxon_G,8_Taxon_H)15)13)9;")
+        alignment = self.root / "alignment.faa"
+        write(alignment, "".join(f">{name}\nMACDEFGHIK\n" for name in SPECIES))
+
+        def fake_run(runner, stage, argv, cwd):
+            if stage == "iqtree_mcmctree_hessian":
+                for name in ("hessian.mcmctree.hessian", "hessian.dummy.phy"):
+                    write(cwd / name, "test input\n")
+                write(cwd / "hessian.rooted.nwk", LABELLED)
+                return
+            settings = dict(line.split(" = ") for line in (cwd / "mcmctree.ctl").read_text().splitlines())
+            attempt = 2 if "_attempt2" in stage else 1
+            self.assertEqual(int(settings["nsample"]), 8 * attempt)
+            self.assertEqual(int(settings["burnin"]), 10 * attempt)
+            # Shared absolute ages vary widely together. Only the derived N1
+            # duration shows the strong chain offset on the first attempt.
+            base = np.array([3, 2.4, 1.4, 1.3, 2.2, 1.1, 1.])
+            rng = np.random.default_rng(12)
+            draws = base + rng.normal(0, 0.7, (8 * attempt, 1))
+            draws[:, 1:] += rng.normal(0, 0.007, (8 * attempt, 6))
+            if attempt == 1 and "_chain2" in stage:
+                draws[:, 1] += 0.15
+            with (cwd / "mcmc.txt").open("w") as stream:
+                stream.write("Gen " + " ".join(f"t_n{i}" for i in range(9, 16)) + "\n")
+                np.savetxt(stream, np.column_stack((20 * np.arange(1, len(draws) + 1), draws)))
+            write(cwd / "mcmctree.out", f"Species tree for FigTree\n{numbered}\n\n{LABELLED}\n")
+
+        for name, retries in (("blocked", 0), ("retried", 1)):
+            target = self.root / name
+            args = [str(self.root / "genomes"), str(self.root / "gff"), "-o", str(target),
+                    "--orthofinder-results", str(self.results), "--no-require-diamond", "--no-wgd-validation",
+                    "--divergence-times", str(self.root / "divergence.txt"), "--dating-alignment", str(alignment),
+                    "--dating-clock", "independent", "--mcmc-burnin", "10", "--mcmc-samples", "8",
+                    "--mcmc-max-retries", str(retries), "--iqtree", sys.executable, "--mcmctree", sys.executable]
+            with patch("awgds.io.Runner.run", fake_run):
+                self.assertEqual(main(args), 0 if retries else 1)
+            dating = target / "work/trees/mcmctree"
+            with (dating / "sampling_attempts.tsv").open() as stream:
+                attempts = list(csv.DictReader(stream, delimiter="\t"))
+            self.assertEqual([r["status"] for r in attempts], ["retry", "passed"] if retries else ["failed"])
+            with (dating / "independent_attempt1_diagnostics.tsv").open() as stream:
+                diagnostics = list(csv.DictReader(stream, delimiter="\t"))
+            self.assertTrue(all(row["status"] == "pass" for row in diagnostics if row["quantity"] == "node_age"))
+            self.assertIn(("branch_duration", "N1"), {(r["quantity"], r["node"])
+                                                       for r in diagnostics if r["status"] == "fail"})
+            self.assertEqual((target / "summary.tsv").is_file(), bool(retries))
 
     def test_replicon_aliases_can_join_scaffolds(self):
         mapping = self.root / "replicons.tsv"

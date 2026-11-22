@@ -14,6 +14,13 @@ from .orthology import locate_annotation, protein_sequence
 from .phylogeny import parse_tree_file, posterior_time_clock, project_tree
 
 
+DEFAULT_MCMC_BURNIN = 1_000_000
+DEFAULT_MCMC_SAMPLES = 1_000_000
+DEFAULT_MCMC_RHAT = 1.05
+DEFAULT_MCMC_MAX_RETRIES = 3
+CLOCK_NAMES = {2: "independent", 3: "autocorrelated"}
+
+
 @dataclass(frozen=True)
 class Calibration:
     lower: float | None
@@ -176,13 +183,13 @@ def single_copy_alignment(results, genomes, aliases, directory, runner, opts, ar
     return {s: "".join(blocks[s]) for s in species}
 
 
-def write_settings(path, clock, seed, root_max, opts):
+def write_settings(path, clock, seed, root_max, burnin, samples, sample_every):
     settings = {
         "seed": seed, "seqfile": "dummy.phy", "treefile": "calibrated.nwk", "outfile": "mcmctree.out",
         "mcmcfile": "mcmc.txt", "ndata": 1, "seqtype": 0, "usedata": "2 in.BV", "clock": clock,
         "RootAge": f"<{root_max/100:.12g}", "BDparas": "1 1 0.1 M", "rgene_gamma": "2 10 1",
         "sigma2_gamma": "2 4 1", "finetune": "1: 0.1 0.1 0.1 0.01 0.5 0.1", "print": 1,
-        "burnin": opts.mcmc_burnin, "sampfreq": opts.mcmc_sample_every, "nsample": opts.mcmc_samples,
+        "burnin": burnin, "sampfreq": sample_every, "nsample": samples,
     }
     with open_text(path, "w") as f:
         for key, value in settings.items():
@@ -202,17 +209,24 @@ def split_rhat(chains):
     return np.sqrt(np.divide(variance, within, out=np.full_like(within, np.nan), where=within > 0))
 
 
-def record_diagnostics(path, name, chains, nodes):
-    rhat = split_rhat(chains)
+def record_diagnostics(path, tree, clock, ages, nodes, limit=DEFAULT_MCMC_RHAT, *, warn=True):
+    lengths = np.split(clock.durations, np.cumsum([len(chain) for chain in ages[:-1]], dtype=int))
+    failures = []
     with open_text(path, "w") as f:
-        table = tsv_writer(f, ("node", "clock", "chains", "draws", "split_rhat"))
-        for i, node in enumerate(nodes):
-            score = None if rhat is None else float(rhat[i])
-            table.writerow((node, name, len(chains), sum(map(len, chains)),
-                            f"{score:.6g}" if score is not None and math.isfinite(score) else "NA"))
-    if rhat is None or not np.isfinite(rhat).all() or np.max(rhat) > 1.05:
-        LOG.warning("%s: some split R-hat values are unavailable or >1.05. Inspect %s before interpreting dates.",
-                    name, path)
+        table = tsv_writer(f, ("node", "clock", "chains", "draws", "split_rhat", "quantity", "limit", "status"))
+        for quantity, labels, chains in (("node_age", nodes, ages), ("branch_duration", tree.scored, lengths)):
+            scores = split_rhat(chains)
+            for i, node in enumerate(labels):
+                score = None if scores is None or not np.isfinite(scores[i]) else float(scores[i])
+                status = "unavailable" if score is None else "fail" if score > limit else "pass"
+                value = "NA" if score is None else f"{score:.9g}"
+                table.writerow((node, clock.name, len(chains), sum(map(len, chains)), value, quantity, limit, status))
+                if status != "pass":
+                    failures.append(f"{quantity} {node}={value}")
+    if failures and warn:
+        LOG.warning("%s: %d age or branch-duration split R-hat checks unavailable or above %g. See %s.",
+                    clock.name, len(failures), limit, path)
+    return failures
 
 
 def link_or_copy(source, destination):
@@ -249,21 +263,63 @@ def run_dating(results, genomes, aliases, runner, directory, opts, bounds, archi
     with open_text(calibrated, "w") as f:
         f.write(f"{len(tree.species)} 1\n{topology(rooted_tree.root, labels)};\n")
     numbers = {"independent": [2], "autocorrelated": [3], "both": [2, 3]}[opts.dating_clock]
-    random = np.random.default_rng(opts.seed + 1)
-    clocks = []
-    for number in numbers:
+    seed_rng = np.random.default_rng(opts.seed + 1)
+    seeds = {number: seed_rng.integers(1, 2147483647, size=2) for number in numbers}
+    files = ((hessian, "in.BV"), (calibrated, "calibrated.nwk"), (dummy, "dummy.phy"))
+    fields = ("clock", "attempt", "burnin_per_chain", "sample_every", "samples_per_chain", "max_rhat",
+              "failed_checks", "status", "chain_1", "chain_2", "diagnostics")
+    with open_text(directory / "sampling_attempts.tsv", "w") as f:
+        attempts = tsv_writer(f, fields)
+        return [sample_clock(tree, runner, directory, opts, number, seeds[number], seed_rng, mcmctree,
+                             bounds[tree.root].upper, files, attempts, f) for number in numbers]
+
+
+def sample_clock(tree, runner, directory, opts, number, seeds, seed_rng, program, root_max, inputs, attempts, log):
+    name = CLOCK_NAMES[number]
+    diagnostics = directory / f"{name}_diagnostics.tsv"
+    for retry in range(opts.mcmc_max_retries + 1):
+        factor = 2**retry
+        burnin, samples = opts.mcmc_burnin * factor, opts.mcmc_samples * factor
+        if retry:
+            iteration_seeds = seed_rng.integers(1, 2147483647, size=2)
+            suffix = f"_attempt{retry + 1}"
+        else:
+            iteration_seeds = seeds
+            suffix = ""
+        pending = []
+        chains = []
+        LOG.info("MCMCtree %s attempt %d/%d: %s burn-in iterations and %s saved samples per chain.",
+                 name, retry + 1, opts.mcmc_max_retries + 1, f"{burnin:,}", f"{samples:,}")
         for chain in (1, 2):
-            work = directory / f"clock{number}_chain{chain}"
+            key = f"clock{number}_chain{chain}{suffix}"
+            work = directory / key
             work.mkdir()
-            for source, name in [(hessian, "in.BV"), (calibrated, "calibrated.nwk"), (dummy, "dummy.phy")]:
-                link_or_copy(source, work / name)
-            write_settings(work / "mcmctree.ctl", number, int(random.integers(1, 2147483647)),
-                           bounds[tree.root].upper, opts)
-            runner.run(f"mcmctree_clock{number}_chain{chain}", [mcmctree, "mcmctree.ctl"], work)
-        name = {2: "independent", 3: "autocorrelated"}[number]
-        chain1, chain2 = (directory / f"clock{number}_chain{x}" for x in (1, 2))
-        clock, draws, nodes = posterior_time_clock(tree, chain1 / "mcmctree.out",
-                        [chain1 / "mcmc.txt", chain2 / "mcmc.txt"], "100Myr", name)
-        record_diagnostics(directory / f"{name}_diagnostics.tsv", name, draws, nodes)
-        clocks.append(clock)
-    return clocks
+            for source, filename in inputs:
+                link_or_copy(source, work / filename)
+            write_settings(work / "mcmctree.ctl", number, int(iteration_seeds[chain - 1]),
+                           root_max, burnin, samples, opts.mcmc_sample_every)
+            pending.append((f"mcmctree_{key}", [program, "mcmctree.ctl"], work))
+            chains.append(work)
+        with ThreadPoolExecutor(max_workers=min(2, opts.threads)) as pool:
+            futures = [pool.submit(runner.run, *cmd) for cmd in pending]
+            for future in futures:
+                future.result()
+        clock, ages, nodes = posterior_time_clock(tree, chains[0] / "mcmctree.out",
+                                                  [p / "mcmc.txt" for p in chains], "100Myr", name)
+        attempt_diagnostics = directory / f"{name}_attempt{retry + 1}_diagnostics.tsv"
+        failures = record_diagnostics(attempt_diagnostics, tree, clock, ages, nodes, opts.mcmc_max_rhat, warn=False)
+        shutil.copyfile(attempt_diagnostics, diagnostics)
+        status = "passed" if not failures else "retry" if retry < opts.mcmc_max_retries else "failed"
+        attempts.writerow((name, retry + 1, burnin, opts.mcmc_sample_every, samples, opts.mcmc_max_rhat,
+                           len(failures), status, chains[0].name, chains[1].name, attempt_diagnostics.name))
+        log.flush()
+        if not failures:
+            LOG.info("MCMCtree %s passed age and branch-duration split R-hat checks (limit %g).",
+                     name, opts.mcmc_max_rhat)
+            return clock
+        reason = f"{len(failures)} check(s): " + ", ".join(failures[:6])
+        if retry < opts.mcmc_max_retries:
+            LOG.warning("MCMCtree %s failed the split R-hat check (%s). Doubling chain length; see %s.",
+                        name, reason, attempt_diagnostics)
+    raise InputError(f"MCMCtree {name} failed to converge after {opts.mcmc_max_retries + 1} attempts "
+                     f"(split R-hat limit {opts.mcmc_max_rhat:g}; {reason}). ADI was not calculated. See {diagnostics}.")

@@ -207,7 +207,8 @@ def paml_report(path):
     return numbered, timed
 
 
-def fixed_time_clock(ref, path, unit, name):
+def dated_edge_lengths(ref, path, unit):
+    """Project all edges of a dated tree onto the labelled analysis topology, in Myr."""
     tree = normalize_numbered_tips(parse_tree_file(path), ref)
     projection = project_tree(ref, tree)
     # Ignore extra outgroups when checking distances, and use projected branch durations.
@@ -224,8 +225,13 @@ def fixed_time_clock(ref, path, unit, name):
     heights = [math.fsum(c.branch_length for c in path) for path in root_paths.values()]
     if max(heights) <= 0 or max(heights) - min(heights) > max(1e-7, max(heights)*1e-4):
         raise InputError(f"{path}: projected time tree is not ultrametric. Check time units and tree format.")
-    lengths = [(depth[projection[b]] - depth[projection[ref.parent[b]]]) * UNIT_TO_MYR[unit]
-               for b in ref.scored]
+    return {b: (depth[projection[b]] - depth[projection[parent]]) * UNIT_TO_MYR[unit]
+            for b, parent in ref.parent.items()}
+
+
+def fixed_time_clock(ref, path, unit, name):
+    edges = dated_edge_lengths(ref, path, unit)
+    lengths = [edges[b] for b in ref.scored]
     positive_lengths(ref.scored, lengths)
     return Clock(name, np.asarray([lengths]), "Myr", str(path))
 

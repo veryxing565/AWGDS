@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "awgds"
-version = "0.3.0"
+version = "0.3.3"
 description = "Ancient Whole-Genome Duplication Search: rank internal branches and test their chromosome evidence."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,4 +15,7 @@ awgds = "awgds.cli:main"
 
 [tool.setuptools]
 packages = ["awgds"]
+
+[tool.setuptools.package-data]
+awgds = ["figures.R"]
 

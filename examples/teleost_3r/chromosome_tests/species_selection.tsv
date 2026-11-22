@@ -1,0 +1,11 @@
+node	role	species	daughter_side	sister_depth	selected	reason	chromosomes_with_genes	coding_loci_on_chromosomes	fraction_placed	qualifying_families	testable_left_targets	testable_right_targets
+N2	target	Anguilla_rostrata	left		yes	eligible	19	24800	0.984126984127	1696		
+N2	target	Megalops_cyprinoides	left		yes	eligible	25	25216	0.998811692941	1928		
+N2	target	Paramormyrops_kingsleyae	left		yes	eligible	25	24398	0.982127042911	1406		
+N2	target	Scleropages_formosus	left		yes	eligible	25	23413	0.994689438355	1529		
+N2	target	Clupea_harengus	right		yes	eligible	26	24305	0.909618263473	1637		
+N2	target	Danio_rerio	right		yes	eligible	25	25975	0.976100108977	1689		
+N2	target	Gasterosteus_aculeatus	right		yes	eligible	22	22768	0.997284275077	1555		
+N2	target	Oryzias_latipes	right		yes	eligible	24	23225	0.984652562852	1526		
+N2	reference	Amia_ocellicauda		1	yes	selected	23	20584	0.997818604877	2387	4	4
+N2	reference	Lepisosteus_oculatus		1	yes	selected	29	20558	0.994822163078	2410	4	4
