@@ -1,4 +1,4 @@
-# AWGDS
+# AWGDS: A tool for detecting and phylogenetically locating whole-genome duplication (WGD) events
 
 ```text
   ###   #   #   ####  ####    ####
@@ -8,14 +8,11 @@
  #   #  #   #   ###   ####   ####
 ```
 
-**Ancient Whole-Genome Duplication Search**  
-A command-line workflow for identifying candidate branches of ancient whole-genome duplication (WGD) using retained gene duplication and shared chromosome correspondences.
+A command-line workflow for identifying candidate branches of ancient whole-genome duplication (WGD) events using retained gene duplication signals and shared chromosome correspondences.
 
-**Python ≥ 3.10 · Linux or WSL for the full analysis · One ranked result table**
+**Python ≥ 3.10 · Linux required for the full analysis**
 
 [Installation](#installation) · [Quick start](#quick-start) · [Plotting](#plotting) · [Teleost 3R example](#teleost-3r-example) · [Outputs](#outputs) · [Input formats](#input-formats) · [Parameters](#parameters) · [Methods](#methods)
-
-AWGDS links within-species A/B gene pairs to duplication events on the species tree. It calculates retained duplication density and uses the Abnormal Duplication Index (ADI) to screen internal branches. For each candidate branch, AWGDS uses an outgroup reference chromosome to test whether both sides of the branch share significant chromosome correspondences. It compares ancestor and descendant branches to assess whether they have evidence for independent events.
 
 ## Installation
 
@@ -31,26 +28,6 @@ awgds --version
 awgds --help
 ```
 
-For a downloaded release wheel, run `python -m pip install ./awgds-0.3.6-py3-none-any.whl` in your selected Python environment. `python -m awgds` is equivalent to the `awgds` command.
-
-| Analysis | External executables |
-| --- | --- |
-| Fresh orthogroups and species tree | OrthoFinder, DIAMOND and the helper tools configured for that OrthoFinder installation |
-| Pair similarity with reused OrthoFinder results | DIAMOND. A compatible `--diamond-hits` table can supply this evidence |
-| Automatic dating with `--divergence-times` | IQ-TREE 3 with `--dating mcmctree`, PAML MCMCtree, and MAFFT for automatic alignments |
-| Revalidation from saved pairs | Python dependencies installed with AWGDS |
-| Plotting completed results | R with `Rscript` and the R package `svglite` |
-
-Put the relevant executables on your `PATH` or pass their locations as [parameters](#parameters). Start OrthoFinder from the environment containing its helper programs. [OrthoFinder](https://orthofinder.github.io/OrthoFinder/tutorials/beginner-tutorial/) · [DIAMOND](https://github.com/bbuchfink/diamond) · [IQ-TREE dating](https://iqtree.github.io/doc/Dating) · [PAML](https://github.com/abacus-gene/paml) · [MAFFT](https://mafft.cbrc.jp/alignment/software/)
-
-Install the optional graphics dependency in the R environment you will use for plotting. The examples were tested with R 4.4 and svglite 2.2.
-
-```bash
-Rscript --vanilla -e 'install.packages("svglite", repos="https://cloud.r-project.org")'
-```
-
-For a separate R environment, use `conda create -n awgds-plot -c conda-forge r-base r-svglite`. Activate that environment or pass its `Rscript` path to `awgds plot --rscript`. The scan and validation commands use their own dependencies. [svglite](https://svglite.r-lib.org/)
-
 ## Quick start
 
 ### 1. Run the whole analysis
@@ -60,7 +37,7 @@ awgds genomes/ annotations/ -o results/ --threads 16 \
   --chromosome-info chromosomes.txt
 ```
 
-Use FASTA genomes and matching GFF3 files with CDS features. Each output directory must be new or empty. With a chromosome-only FASTA and GFF3 collection, omit `--chromosome-info`. With no dating input, AWGDS uses the original OrthoFinder branch lengths. Open `results/summary.tsv` when the run completes.
+If the FASTA and GFF3 files contain only chromosome-level sequences and their corresponding annotations, the `--chromosome-info` parameter can be omitted.
 
 ### 2. Reuse OrthoFinder and a dated tree
 
@@ -71,47 +48,24 @@ awgds genomes/ annotations/ -o dated_results/ --threads 16 \
   --time-tree clock=chronogram.nwk --time-unit Myr
 ```
 
-For two clocks, repeat `--time-tree` and supply a common `--time-unit` or one unit per input. To date the species tree from calibration points or intervals, use `--divergence-times divergence_times.txt`. See [Dating inputs](#dating-inputs).
-
-### 3. Revalidate the recommended branches
-
-```bash
-awgds validate results/ -o revalidated/ --threads 16 --wgd-local always
-```
-
-Point `validate` to the **full run directory**. It reads the saved ADI scores, labelled species tree and branch pairs, and uses the recorded genome, GFF3 and OrthoFinder membership inputs. It writes a unified `summary.tsv` with the original ADI ranking and the current WGD evidence. This also applies the updated validation to AWGDS 0.3.1 and earlier full runs. You can supply replacement paths when inputs from the same genome release have moved.
-
-The help for each command starts with runnable examples and the required inputs and output. Run `awgds -h`, `awgds validate -h` or `awgds plot -h`.
-
 ## Plotting
 
 ```bash
 awgds plot results/
-awgds plot revalidated/ --figure tree --clock autocorrelated
-awgds plot results/ --figure tree --outgroup Taxon_E --outgroup Taxon_F
-awgds plot results/ --figure tree --rooting unrooted
-awgds plot results/ --figure chromosomes --node N2 --all-chromosomes
+awgds plot results/ --outgroup Taxon_E --outgroup Taxon_F
 ```
 
-`plot` runs separately after the analysis. Give it a completed scan or validation directory. It reads the saved summary, tree files and chromosome evidence, then writes `time_tree.svg` and `time_tree.pdf` under `RUN/figures/`. Each plotted chromosome panel has its own pair of files, such as `chromosome_correspondence_N2.svg` and `chromosome_correspondence_N2.pdf`. SVG labels are editable text. A repeated plot replaces the files for each plotted tree or node. `--figure tree` draws only the tree and `--figure chromosomes` draws only the chromosome panels. The command reports panels whose inputs are unavailable. For a moved validation output, use `--source-run DIR` to locate the original dating files.
-
-**Time tree.** The independent-rates clock is preferred when available. Use `--clock NAME` to select another saved clock. The plot reads the archived input chronogram, the dated tree in an imported MCMCtree report, or the chronograms from the accepted MCMCtree chains. When both accepted trees are present, each branch length is their mean. Clades are mapped to the analysis tree so the original candidate branch identifiers and raw ADI values follow the correct edges. Red marks candidates retained by the final chromosome validation. Their age ranges span the start and end of the branches in the calibrated tree. Branches classified as ancestral or unresolved nested signals use ordinary tree styling. Other branches recommended by ADI are marked in blue.
-
-The default midpoint root keeps all patristic distances. Supply one `--outgroup SPECIES` per tip in an outgroup separated by a single edge. `--rooting original` uses the analysis root. A rooted tree with equal root-to-tip distances has an age axis in Ma. When an alternative root changes those distances, the axis gives distance from the display root in Myr and WGD branch age ranges still come from the original chronogram. An unrooted phylogram shows a Myr scale bar. A time tree requires saved calibration.
-
-**Chromosome correspondence.** The default export draws one figure per branch with final shared macrosynteny and a drawable comparison. When the run has no such status, the export draws the highest-ranked branch with drawable comparisons. Each panel displays the node name. The best recorded trio for a branch consists of one species from each daughter lineage and the outgroup between them. Trios are ranked by the number of reference chromosomes with passing shared evidence for the exact trio, then the sum of their phase-consistent families, followed by significant chromosome coverage across both sides. The selection uses the archived evidence, which retains one best shared comparison per reference chromosome. Dark connections identify the exact pairs in its shared evidence and lighter connections show the other significant pairs. Chromosome bars are schematic.
-
-By default each row contains chromosomes with a significant link in the selected trio. `--all-chromosomes` also displays mapped chromosomes with no significant correspondence. Chromosomes take their highest supported category in this order: independently shared, shared, corresponding, and no correspondence. Independently shared chromosomes are shown when a confirmed descendant WGD has corresponding evidence distinct from a confirmed ancestor WGD. To use custom genome names, pass `--genome-labels FILE.tsv` with the columns `species` and `genome_id`. To draw a single branch, use `--node NODE`.
+The `plot` command runs separately after the analysis and takes a completed run directory as input. It generates `time_tree.svg` and `time_tree.pdf` under `RUN/figures/`. For nodes that pass chromosome validation, AWGDS selects the best species combination to generate chromosome correspondence plots, such as `chromosome_correspondence_N2.svg` and `chromosome_correspondence_N2.pdf`. Use `--figure tree` to plot only the species tree and `--figure chromosomes` to plot only the chromosome correspondence panels. Use `--source-run DIR` to locate the original dating files. Repeat `--outgroup SPECIES` to specify each species in the outgroup.
 
 ## Teleost 3R example
 
-This run evaluates the ancient teleost genome duplication using eight teleosts and two outgroups, spotted gar and bowfin. Of the eight scored internal branches, only the teleost ancestor branch `N2` exceeded the ADI threshold.
+Eight teleost species and two outgroups (spotted gar and bowfin) were used to evaluate the ancient teleost whole-genome duplication event. Of the eight internal branches scored by ADI, only the teleost ancestor branch `N2` exceeded the ADI threshold and passed chromosome validation.
 
 | Result | Value |
 | --- | --- |
 | ADI for `N2` | 0.658085, rank 1 |
 | ADI threshold | 0.595366 |
-| Ingroup–outgroup combinations with significant correspondences | 16 of 16 tested |
+| Ingroup–outgroup combinations with significant chromosome correspondences | 16 of 16 tested |
 | Spotted gar reference chromosomes with shared support | 22 of 29 testable |
 | Bowfin reference chromosomes with shared support | 21 of 23 testable |
 | Final status | `shared_macrosynteny` |
@@ -120,50 +74,41 @@ This run evaluates the ancient teleost genome duplication using eight teleosts a
 
 ![Chromosome correspondences for N2 with spotted gar in the middle row](examples/teleost_3r/figures/chromosome_correspondence_N2.svg)
 
-The chromosome panel illustrates one trio selected for `N2`. The outgroup totals in the table combine support across all tested combinations for each outgroup. [Time tree PDF](examples/teleost_3r/figures/time_tree.pdf) · [Chromosome panel PDF](examples/teleost_3r/figures/chromosome_correspondence_N2.pdf)
+[Time tree PDF](examples/teleost_3r/figures/time_tree.pdf) · [Chromosome correspondence panel PDF](examples/teleost_3r/figures/chromosome_correspondence_N2.pdf)
 
-The [plotting example](examples/teleost_3r/README.md) contains the saved 3R [branch summary](examples/teleost_3r/summary.tsv), [outgroup summary](examples/teleost_3r/chromosome_tests/outgroup_summary.tsv), and the files needed to redraw the figures with R.
-
-```bash
-awgds plot examples/teleost_3r/
-awgds plot examples/teleost_3r/ --figure chromosomes --node N2
-```
+The [plotting example](examples/teleost_3r/README.md) contains the saved 3R [branch summary](examples/teleost_3r/summary.tsv), [outgroup summary](examples/teleost_3r/chromosome_tests/outgroup_summary.tsv), and the files required to reproduce these figures using R.
 
 ## Outputs
 
 ### The main result
 
-**`summary.tsv`** contains one row per scored internal branch in ADI rank order. It includes branches below the recommendation threshold, with their WGD evaluation status.
+**`summary.tsv`** contains one row per scored internal branch in ADI rank order, including branches below the recommendation threshold and their WGD evaluation status. It also provides detailed chromosome validation results.
 
 | Columns | Contents |
 | --- | --- |
-| `rank`, `node`, `parent` | Order and labels from the rooted species tree |
-| `density_unit`, `clock_density_<name>` | Unit and median retained duplication density for each clock |
-| `adi_raw`, `adi_percent`, `recommended` | ADI, its relative 0–100 scale and whether the branch is an ADI candidate |
+| `rank`, `node`, `parent` | Branch rank and node and parent labels from the rooted species tree |
+| `density_unit`, `clock_density_<name>` | Density unit and median retained duplication density under each molecular clock model |
+| `adi_raw`, `adi_percent`, `recommended` | Raw ADI value, ADI rescaled to a relative 0–100 scale, and whether the branch is recommended as an ADI candidate |
 | `global_ratio`, `neighbor_ratio` | Conservative ratios against the whole-tree and neighboring-branch backgrounds |
-| `wgd_result`, `wgd_diagnostic` | WGD chromosome evidence (`detected`, `not_detected`, or `NA`) and its fixed reason code |
-| `wgd_significant_correspondences` | Sum of significant chromosome correspondences across tested ingroup–outgroup combinations |
-| `wgd_independent_reference` | Reference used for the maximum number of independent shared chromosomes, when applicable |
-| `wgd_status`, `wgd_macro_status` | Final validation outcome and the within-branch chromosome outcome before ancestor comparison |
-| `wgd_ancestor_nodes`, `wgd_distinct_reference_chromosomes` | Ancestor branches considered and the largest number of reference chromosomes with distinct two-sided support in any one reference |
-| `wgd_selected_references` | Selected outgroup species |
-| `wgd_tested_target_reference_combinations`, `wgd_positive_target_reference_combinations`, `wgd_positive_pairs` | Ingroup–outgroup test counts and the combinations with at least one significant chromosome correspondence. Each entry uses `ingroup\|outgroup` |
-| `wgd_reference_coverage` | Shared versus testable chromosomes for each reference, for example `Taxon_C=3/3;Taxon_E=2/4` |
-| `wgd_best_reference`, `wgd_shared_reference_chromosomes`, `wgd_testable_reference_chromosomes`, `wgd_shared_chromosome_fraction` | The strongest reference and its chromosome evidence |
-| `wgd_two_sided_references`, `wgd_left_eligible_targets`, `wgd_right_eligible_targets` | Availability of comparisons across the daughter split |
-| `wgd_local_check`, `wgd_local_matches`, `wgd_local_target_pairs` | Local collinearity check status, match count and species pairs on opposite sides of the branch |
+| `wgd_result`, `wgd_diagnostic` | WGD chromosome evidence (`detected`, `not_detected`, or `NA`) and the corresponding fixed reason code |
+| `wgd_significant_correspondences` | Total number of significant chromosome correspondences across all tested ingroup–outgroup combinations |
+| `wgd_independent_reference` | Reference species with the highest number of independently shared chromosomes, when applicable |
+| `wgd_status`, `wgd_macro_status` | Final validation outcome and within-branch chromosome validation outcome before ancestor comparison |
+| `wgd_ancestor_nodes`, `wgd_distinct_reference_chromosomes` | Ancestor branches included in the comparison and the maximum number of reference chromosomes with distinct two-sided support in any single reference species |
+| `wgd_selected_references` | Selected outgroup reference species |
+| `wgd_tested_target_reference_combinations`, `wgd_positive_target_reference_combinations`, `wgd_positive_pairs` | Number of tested ingroup–outgroup combinations, number of combinations with at least one significant chromosome correspondence, and the corresponding combinations. Each entry uses the `ingroup\|outgroup` format |
+| `wgd_reference_coverage` | Ratio of chromosomes with shared support to testable chromosomes for each reference species, for example `Taxon_C=3/3;Taxon_E=2/4` |
+| `wgd_best_reference`, `wgd_shared_reference_chromosomes`, `wgd_testable_reference_chromosomes`, `wgd_shared_chromosome_fraction` | Reference species with the strongest evidence, its number of shared reference chromosomes, number of testable reference chromosomes, and shared chromosome fraction |
+| `wgd_two_sided_references`, `wgd_left_eligible_targets`, `wgd_right_eligible_targets` | Availability of reference species and eligible target species for comparisons across the two daughter lineages |
+| `wgd_local_check`, `wgd_local_matches`, `wgd_local_target_pairs` | Local collinearity validation status, number of matches, and tested species pairs on opposite sides of the branch |
 
-`detected` indicates that the applicable shared or independent chromosome threshold was met. `not_detected` indicates that two-sided comparisons were tested but the chromosome evidence did not support a WGD on the focal branch. This includes tests with zero significant correspondences. `NA` indicates that the chromosome test was skipped or could not assess both daughter lineages against a common reference. See `wgd_diagnostic` for the reason and the numeric columns for counts. An observed zero is recorded as `0`.
+`detected` indicates that the branch passed chromosome validation, supporting a potential WGD event on that internal branch. `not_detected` indicates that the chromosome evidence does not support a WGD event on the focal branch.
 
 | `wgd_result` | Allowed `wgd_diagnostic` values |
 | --- | --- |
 | `detected` | `shared_threshold_met`, `independent_threshold_met` |
 | `not_detected` | `no_significant_correspondence`, `shared_below_threshold`, `ancestral_signal`, `nested_signal_unresolved` |
 | `NA` | `adi_not_scored`, `adi_below_threshold`, `validation_disabled`, `validation_pending`, `unusable_input`, `no_eligible_comparison`, `one_sided_coverage` |
-
-In the legacy column `wgd_status`, `shared_macrosynteny` identifies branches retained as WGD candidates after ancestor comparison. `ancestral_macrosynteny` identifies branches whose matching links to the same ancestor reach the chromosome threshold and whose distinct links fall below it. `unresolved_nested_signal` identifies nested branches that pass the within-branch test and lack enough comparable evidence to reach either threshold. The within-branch evidence remains available for both nested statuses.
-
-`no_broad_linkage_detected` means an eligible comparison fell below the within-branch coverage criterion. `insufficient_data` records limited chromosome or anchor coverage. `not_recommended`, `not_scored` and `validation_disabled` identify branches outside the validation run. `pending` marks a saved ADI checkpoint while validation is in progress or incomplete. A local check with zero matches has `0` in its match column. A skipped local check has `NA`.
 
 ### Retained files
 
@@ -198,28 +143,6 @@ results/
         `-- events.tsv.gz                # Duplication event and pair evidence
 ```
 
-| Path | What to keep it for |
-| --- | --- |
-| `run.json` | Run status, version, input provenance, clock models, ADI threshold and relative result paths in `outputs`. Check for `"status": "completed"` before using a final run |
-| `work/inputs/input_files.tsv`, `extraction.tsv` and optional maps | Genome and annotation provenance. Fresh OrthoFinder inputs are available in `work/inputs/proteins/` |
-| `work/orthofinder/` | OrthoFinder's native result directory, including the original labels, memberships and duplication calls. In reuse mode the original result path is recorded in `run.json` |
-| `work/trees/species_tree.nwk` | Labelled rooted species tree used for branch assignments |
-| `work/trees/imported/`, `work/trees/mcmctree/` | Saved time-tree inputs, compressed imported posterior traces and diagnostics, or generated dated trees, calibration settings, alignments and chains |
-| `work/similarity/diamond_hits.tsv.gz` | Candidate hits suitable for `--diamond-hits` with the same eligible genes and search settings. `--keep-search` keeps candidate FASTAs, identifier maps, databases and native hits under `work/similarity/raw/` |
-| `work/branches/pairs/<node>.pairs.tsv.gz` | A/B IDs, species, orthogroup, gene-tree split, GFF3 coordinates, replicons and hit metrics. `used_in_adi=1` marks pairs from contributing events in the common ADI panel |
-| `adi/orthogroups.tsv` and `adi/orthogroup_species_pairs.tsv.gz` | Orthogroups in the ADI set and their observations of shared retained duplication for species pairs |
-| `adi/retained_duplication_density.tsv` | Per-clock branch lengths, retained duplication density intervals and ADI backgrounds |
-| `chromosome_tests/species_selection.tsv` and `chromosome_tests/chromosomes.tsv` | Ingroup and outgroup selection and the sequence-to-chromosome assignments |
-| `chromosome_tests/ingroup_outgroup_tests.tsv` | Orthogroup anchor counts, eligibility and counts of significant correspondences for each species comparison |
-| `chromosome_tests/chromosome_correspondences.tsv.gz` | One reference chromosome and two ingroup chromosomes per correspondence, with observed weight, max-adjusted permutation P-value and significance |
-| `chromosome_tests/shared_chromosome_correspondences.tsv` | Correspondences on both sides with matching duplication events and A/B copy orientation, plus an independent comparison when separately supported |
-| `chromosome_tests/outgroup_summary.tsv` | Testable and shared reference chromosomes, overlap with ancestor branches and support for distinct correspondences |
-| `chromosome_tests/local_collinearity.tsv` | Matched short collinear chains, including node, species, ranges and duplication events. Created when the local check runs |
-| `chromosome_tests/matched_orthogroups.tsv` | Optional comparisons across branches after matching the number of orthogroups |
-| `figures/` | Time tree and one chromosome panel per plotted node, each in SVG and PDF |
-
-The chromosome test directory appears when at least one ADI candidate is evaluated. Dating and raw search directories appear when the corresponding options are used. Revalidation writes its own `summary.tsv` and `chromosome_tests/`. Its `run.json` points to the original full run for the ADI details, gene pairs and dated tree. AWGDS reads earlier output layouts for `validate` and `plot`.
-
 ## Input formats
 
 ### Genome FASTA and GFF3
@@ -240,7 +163,7 @@ chr01	Example	mRNA	1	66	.	+	.	ID=g1.t1;Parent=g1
 chr01	Example	CDS	1	66	.	+	0	Parent=g1.t1
 ```
 
-For a fresh run, the longest usable CDS translation per gene is selected. Reuse assemblies and annotations from the same releases used to generate the OrthoFinder proteins. [GFF3 specification](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md)
+For a fresh run, the longest usable CDS translation per gene is selected. Reuse assemblies and annotations from the same releases used to generate the OrthoFinder proteins. 
 
 ### Chromosome assignments
 
@@ -256,66 +179,17 @@ Taxon_B	chr02	chr02
 
 In whitelist mode, omitted sequences remain unassigned. Without a whitelist or replicon map, AWGDS assumes all supplied FASTA sequences are chromosomes. [Chromosome whitelist example](examples/chromosomes.txt) · [Legacy replicon map example](examples/replicon_map.tsv)
 
-### Reusable orthogroups and protein hits
+### Reusable orthogroups
 
-`--orthofinder-results` points to an OrthoFinder result directory with the labelled species tree, duplication calls and orthogroup tables. These paths are standard.
-
-```text
-Results_Nov09/
-|-- Species_Tree/SpeciesTree_rooted_node_labels.txt
-|-- Gene_Duplication_Events/Duplications.tsv
-|-- Orthogroups/Orthogroups.tsv
-|-- Orthogroups/Orthogroups.GeneCount.tsv
-`-- WorkingDirectory/                   # Archived protein FASTAs, when available
-```
-
-The species-tree tips and orthogroup columns must match the genome keys. Chromosome verification uses orthogroup membership to anchor outgroup singleton genes. AWGDS can reuse the archived protein sequences in a complete `WorkingDirectory`. Pass `--gene-id-map` to resolve individual OrthoFinder IDs against your annotation.
-
-```text
-species	orthofinder_id	gff_id
-Taxon_A	old_transcript_100	g1.t1
-```
-
-`--diamond-hits` accepts AWGDS's normalized hit export. `species`, `gene1`, `gene2`, `evalue` and `bitscore` are required. Identity and query/subject coverage are percentages and support the corresponding filters.
-
-```text
-species	gene1	gene2	evalue	bitscore	pident	qcov	scov
-Taxon_A	g1.t1	g2.t1	1e-30	142	61.5	93	91
-```
-
-[ID map example](examples/gene_id_map.tsv)
+`--orthofinder-results` specifies the OrthoFinder results directory.
 
 ### Dating inputs
 
-**Fixed trees.** `--time-tree` accepts a dated, rooted Newick tree, a FigTree/NEXUS tree or the dated mean tree in an MCMCtree report. Supply `--time-unit` as `years`, `kyr`, `Myr`, `100Myr` or `Gyr`. Target species must be present. After extra tips are pruned, the rooted clades must agree with the OrthoFinder tree and the projected time tree must be ultrametric.
+**Fixed time trees.** `--time-tree` accepts a dated, rooted Newick tree, a FigTree/NEXUS tree, or the dated mean tree from an MCMCtree report. Use `--time-unit` to specify the time unit: `years`, `kyr`, `Myr`, `100Myr`, or `Gyr`. The time tree must contain all target species. After pruning extra tips, the rooted clades must agree with the OrthoFinder species tree, and the projected time tree must be ultrametric.
 
 ```newick
 ((Taxon_A:5,Taxon_B:5):10,(Taxon_C:5,Taxon_D:5):10);
 ```
-
-**Posterior draws.** Provide the matching MCMCtree report and its comma-separated traces to propagate dating uncertainty. The report must include the numbered tree and the traces must contain its age columns, such as `t_n9`. Supply the report's original length unit.
-
-```bash
-awgds genomes/ annotations/ -o posterior_run/ \
-  --orthofinder-results Results_Nov09/ \
-  --mcmc-posterior independent dating/clock2_chain1/mcmctree.out \
-    dating/clock2_chain1/mcmc.txt,dating/clock2_chain2/mcmc.txt \
-  --time-unit 100Myr
-```
-
-When mixing fixed trees and posterior bundles, list repeatable units in the order of the fixed trees followed by the posterior bundles. A single unit applies to all inputs.
-
-**Calibrations.** `--divergence-times` takes a tab-separated table. In each row, `species_a` and `species_b` define the calibrated MRCA. Supply both `min_mya` and `max_mya` or a positive `age_mya`. By default, a point age becomes a soft interval of ±20%. The root needs either a calibration row or `--root-max-mya`. An optional `source` column records where an age came from.
-
-```text
-species_a	species_b	age_mya	min_mya	max_mya	source
-Taxon_A	Taxon_D		170	260	Illustrative root range
-Taxon_A	Taxon_B	100			Illustrative point age
-```
-
-AWGDS uses all complete single-copy groups for the MAFFT and IQ-TREE alignment workflow by default. `--dating-alignment` accepts a pre-aligned protein FASTA or relaxed PHYLIP with one record per sampled species. [Calibration example](examples/divergence_times.txt)
-
-For automatic dating, each clock starts with two independent chains, each with 1,000,000 burn-in iterations and 1,000,000 saved draws. Before calculating ADI, AWGDS checks split R-hat for every internal node age and every scored branch duration. A duration is calculated from the parent and daughter ages in the same posterior draw. When a diagnostic is unavailable or exceeds 1.05, AWGDS reruns the affected clock with two new seeds and doubles both burn-in and saved draws. It reuses the alignment, tree and Hessian. After three unsuccessful retries, the run stops before ADI and records the failed checks. The per-attempt diagnostics and `sampling_attempts.tsv` are saved in `work/trees/mcmctree/`. Imported traces also receive both diagnostics and warnings where applicable.
 
 ## Parameters
 
@@ -422,31 +296,6 @@ An updated chromosome whitelist in `validate` operates on the candidate pairs al
 | `--wgd-matched-permutations N` | `499` | Permutations per matched resample |
 
 </details>
-
-## Methods
-
-1. **Screen A/B gene pairs.** AWGDS reads the two child clades of each OrthoFinder duplication event and screens gene pairs within each descendant species. By default, the genes belong to the same orthogroup, satisfy the DIAMOND similarity criterion and occur on different chromosomes or scaffolds. The event must have a qualifying pair on each side of the branch.
-2. **Calculate ADI.** For each species pair across the two sides of a branch, an orthogroup contributes once if both species retain a qualifying gene pair from the same duplication event. AWGDS averages counts over species pairs and divides by the branch length and the size of the common orthogroup set to obtain retained duplication density per 1,000 orthogroups. Orthogroup bootstraps and, when provided, joint posterior branch lengths give density intervals. ADI compares the branch's lower density limit to global and neighboring-branch backgrounds based on upper density limits. It takes the smaller ratio across clock models for each valid background and the larger ratio across backgrounds. An ADI above `Q3 + 1.5 × IQR` identifies a candidate branch.
-3. **Test chromosome correspondences.** A single-copy gene in the outgroup anchors its orthogroup to a reference chromosome. The orthogroup's weight is divided across the supported pairs of ingroup chromosomes. A max-statistic permutation assesses each correspondence in an ingroup–outgroup comparison. Shared chromosome evidence requires matching duplication events and consistent A/B copy orientation in descendants on both sides of the branch. AWGDS can also check for shared local collinearity.
-4. **Compare ancestor and descendant branches.** AWGDS checks whether both sides of a descendant branch reproduce correspondences already observed for the same ancestor branch, outgroup, and reference chromosome. A reference chromosome provides distinct support if comparable correspondences exist for all retained ancestors and both descendant sides have different ingroup chromosome pairs. The shared chromosome threshold is applied within each outgroup to assess evidence for an independent WGD.
-
-ADI describes enrichment of detectable retained duplication. The permutation P-values assess individual chromosome correspondences. Branch-level chromosome evidence depends on shared support across both sides and the ancestor comparison. Copy loss, chromosome rearrangement, gene-family reconstruction, assemblies and species sampling all affect detection.
-
-## Troubleshooting
-
-| Message or result | What to check |
-| --- | --- |
-| Species names differ | FASTA and GFF3 filename prefixes, tree tip labels and orthogroup column names, including case |
-| Missing or non-positive branch lengths | Use a compatible rooted tree with positive internal branch lengths or supply explicit time inputs |
-| No recommendable ADI scores | Check the shared family panel, candidate filters and retained A/B pairs in `work/branches/branch_counts.tsv` |
-| Limited chromosome evidence | Check the whitelist and `chromosome_tests/species_selection.tsv` for eligible outgroups and species on both sides of the branch |
-| An external command failed | Open the command-specific log under `logs/tools/` and check the executable and its dependencies |
-
-To run the regression tests from the source tree after installation:
-
-```bash
-python -m unittest discover -s tests -v
-```
 
 ## Citation
 
