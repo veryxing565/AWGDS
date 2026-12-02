@@ -16,16 +16,20 @@ A command-line workflow for identifying candidate branches of ancient whole-geno
 
 ## Installation
 
-Clone the repository and install AWGDS with Python 3.10 or later.
-
+1. Create and activate the Conda environment
+```bash
+conda create -n awgds --override-channels -c conda-forge -c bioconda --strict-channel-priority python=3.12 git pip 'setuptools>=77.0.3' wheel 'biopython>=1.81' 'numpy>=1.24' 'threadpoolctl>=3.1' orthofinder=3.2 mcl famsa fasttree diamond=2.2.8 iqtree=3.1.4 mafft paml=4.10.10 r-base r-svglite=2.2.2
+conda activate awgds
+```
+2. Install AWGDS 0.3.6
 ```bash
 git clone https://github.com/veryxing565/AWGDS.git
 cd AWGDS
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install .
-awgds --version
-awgds --help
+python -m pip install --no-build-isolation --no-deps .
+```
+3. Verify the installation
+```bash
+awgds –version
 ```
 Fresh runs use OrthoFinder with MCL, FAMSA and FastTree, plus DIAMOND, IQ-TREE 3 with MCMCtree dating support, MAFFT and PAML MCMCtree. The analysis environment used Python 3.12.16, Biopython 1.88, NumPy 2.5.4, threadpoolctl 3.7.0, OrthoFinder 3.2, MCL 22-282, FAMSA 2.4.1, FastTree 2.2.0, DIAMOND 2.2.8, IQ-TREE 3.1.4, MAFFT 7.526, PAML 4.10.10, R 4.4.3 and svglite 2.2.2.
 
