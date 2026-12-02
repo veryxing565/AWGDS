@@ -27,6 +27,7 @@ python -m pip install .
 awgds --version
 awgds --help
 ```
+Fresh runs use OrthoFinder with MCL, FAMSA and FastTree, plus DIAMOND, IQ-TREE 3 with MCMCtree dating support, MAFFT and PAML MCMCtree. The analysis environment used Python 3.12.16, Biopython 1.88, NumPy 2.5.4, threadpoolctl 3.7.0, OrthoFinder 3.2, MCL 22-282, FAMSA 2.4.1, FastTree 2.2.0, DIAMOND 2.2.8, IQ-TREE 3.1.4, MAFFT 7.526, PAML 4.10.10, R 4.4.3 and svglite 2.2.2.
 
 ## Quick start
 
