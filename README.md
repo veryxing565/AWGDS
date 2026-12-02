@@ -12,7 +12,7 @@ A command-line workflow for identifying candidate branches of ancient whole-geno
 
 **Python ≥ 3.10 · Linux required for the full analysis**
 
-[Installation](#installation) · [Quick start](#quick-start) · [Plotting](#plotting) · [Teleost 3R example](#teleost-3r-example) · [Outputs](#outputs) · [Input formats](#input-formats) · [Parameters](#parameters) · [Methods](#methods)
+[Installation](#installation) · [Quick start](#quick-start) · [Plotting](#plotting) · [Teleost 3R example](#teleost-3r-example) · [Outputs](#outputs) · [Input formats](#input-formats) · [Parameters](#parameters)
 
 ## Installation
 
