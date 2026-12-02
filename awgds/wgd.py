@@ -27,7 +27,7 @@ LINK_FIELDS = ("node", "reference", "target", "daughter_side", "reference_chromo
 SHARED_FIELDS = ("node", "reference", "reference_chromosome", "left_target", "left_chromosome_1",
                  "left_chromosome_2", "right_target", "right_chromosome_1", "right_chromosome_2",
                  "shared_event_families", "phase_consistent_families", "swap_target_chromosomes",
-                 "common_events", "passes")
+                 "common_events", "passes", "independent")
 REFERENCE_FIELDS = ("node", "reference", "sister_depth", "left_targets_tested", "right_targets_tested",
                     "testable_reference_chromosomes", "shared_reference_chromosomes", "shared_chromosome_fraction",
                     "reference_chromosomes_shared_with_ancestors", "distinct_reference_chromosomes")
@@ -221,7 +221,7 @@ def plan_branch(tree, branch, targets, groups, genomes, aliases, chromosomes, ca
         reason = "selected" if kept else "reference_limit" if counts else "no_testable_targets"
         selection.writerow((branch.name, "reference", ref.species, "", ref.depth, "yes" if kept else "no", reason,
                             *chr_stats(chromosomes, ref.species), len(ref.anchors), counts["left"], counts["right"]))
-    return selected
+    return selected, bool(reference_plans)
 
 
 def chr_stats(chromosomes, species):
@@ -253,7 +253,7 @@ def shared_links(node, ref, left, right, opts, writer, ancestors):
                     ancestors, ref, chromosome, target, hit.target_pair)
                 for target, hit, _ in (*left[chromosome], *right[chromosome])
             }
-        best = None
+        best = best_independent = None
         for (sp1, hit1, e1), (sp2, hit2, e2) in product(left[chromosome], right[chromosome]):
             shared, swap, events = phase_agreement(e1, e2)
             if not shared:
@@ -261,8 +261,7 @@ def shared_links(node, ref, left, right, opts, writer, ancestors):
             # Keep the best comparison for this reference chromosome. Nearby
             # species sharing the same chromosome evidence only contribute once.
             key = (len(events), shared, -max(hit1.p_max, hit2.p_max))
-            if best is None or best[0] < key:
-                best = (key, sp1, hit1, sp2, hit2, shared, swap, events)
+            independent = False
             if ancestors and len(events) >= opts.wgd_min_shared_events:
                 # Check every supported comparison so a stronger inherited hit
                 # cannot hide a second, distinct correspondence.
@@ -272,14 +271,25 @@ def shared_links(node, ref, left, right, opts, writer, ancestors):
                     inherited[ancestor].add(chromosome)
                 if left_distinct and right_distinct:
                     distinct.add(chromosome)
+                    independent = True
+            match = (key, sp1, hit1, sp2, hit2, shared, swap, events, independent)
+            if best is None or best[0] < key:
+                best = match
+            if independent and (best_independent is None or best_independent[0] < key):
+                best_independent = match
         if best is None:
             continue
-        _, sp1, hit1, sp2, hit2, shared, swap, events = best
-        supported = len(events) >= opts.wgd_min_shared_events
-        if supported:
-            passed.add(chromosome)
-        writer.writerow((node, ref, chromosome, sp1, *hit1.target_pair, sp2, *hit2.target_pair,
-                         shared, len(events), int(swap), ";".join(f"{g}:{e}" for g, e in events), int(supported)))
+        records = [best]
+        # A stronger inherited match must not hide the independent pair from plots.
+        if best_independent is not None and not best[-1]:
+            records.append(best_independent)
+        for _, sp1, hit1, sp2, hit2, shared, swap, events, independent in records:
+            supported = len(events) >= opts.wgd_min_shared_events
+            if supported:
+                passed.add(chromosome)
+            writer.writerow((node, ref, chromosome, sp1, *hit1.target_pair, sp2, *hit2.target_pair,
+                             shared, len(events), int(swap), ";".join(f"{g}:{e}" for g, e in events),
+                             int(supported), int(independent)))
     return passed, inherited, distinct
 
 
@@ -287,7 +297,8 @@ def validate_branch(node, references, targets, opts, writers, pool, match_contex
     tested, positive, coverage = 0, [], []
     per_reference = []
     profile = {}
-    most_inherited = most_distinct = 0
+    most_inherited = most_distinct = significant_count = 0
+    distinct_reference = None
     for rank, ref in enumerate(references):
         comparable = set(), set()
         by_side = defaultdict(list), defaultdict(list)
@@ -317,6 +328,7 @@ def validate_branch(node, references, targets, opts, writers, pool, match_contex
                     significant[c.species, hit.reference_chromosome].add(hit.target_pair)
                     phases = family_phases(targets[c.species], ref.anchors, hit)
                     by_side[index][hit.reference_chromosome].append((c.species, hit, phases))
+            significant_count += n_pass
             if n_pass:
                 positive.append((c.species, ref.species))
             writers["tests"].writerow((node, ref.species, c.species, c.side,
@@ -328,7 +340,8 @@ def validate_branch(node, references, targets, opts, writers, pool, match_contex
         profile.update({(ref.species, target, chrom): pairs
                         for (target, chrom), pairs in significant.items() if chrom in found})
         most_inherited = max(most_inherited, max(map(len, inherited.values()), default=0))
-        most_distinct = max(most_distinct, len(distinct))
+        if len(ref.sides) == 2 and (distinct_reference is None or len(distinct) > most_distinct):
+            most_distinct, distinct_reference = len(distinct), ref.species
         denominator = comparable[0] & comparable[1]
         counts = ref.sides
         ratio = fmt(len(found) / len(denominator) if denominator else None)
@@ -342,7 +355,8 @@ def validate_branch(node, references, targets, opts, writers, pool, match_contex
             coverage.append((len(found), len(denominator), -rank, ref.species))
     comparable = [x for x in coverage if x[1] >= opts.wgd_min_shared_chromosomes]
     best = max(comparable or coverage, key=lambda x: (x[0], x[0] / x[1], x[2]), default=None)
-    macro_status = "insufficient_data"
+    two_sided = sum(len(r.sides) == 2 for r in references)
+    macro_status = "no_broad_linkage_detected" if two_sided else "insufficient_data"
     if comparable:
         macro_status = ("shared_macrosynteny" if best[0] >= opts.wgd_min_shared_chromosomes
                         else "no_broad_linkage_detected")
@@ -353,11 +367,14 @@ def validate_branch(node, references, targets, opts, writers, pool, match_contex
     n_shared, n_testable, _, best_ref = best or (0, 0, 0, "")
     return {
         "status": status, "macro_status": macro_status, "ancestor_nodes": ",".join(ancestors) or "NA",
-        "distinct_reference_chromosomes": most_distinct if ancestors else "NA",
+        "distinct_reference_chromosomes": most_distinct if ancestors and macro_status == "shared_macrosynteny" else "NA",
+        "independent_reference": distinct_reference if ancestors and macro_status == "shared_macrosynteny" else "NA",
+        "significant_correspondences": significant_count, "two_sided_references": two_sided,
         "tested_target_reference_combinations": tested,
         "positive_target_reference_combinations": len(positive), "positive_pairs": format_pairs(positive),
         "reference_coverage": ";".join(per_reference), "best_reference": best_ref,
-        "shared_reference_chromosomes": n_shared, "testable_reference_chromosomes": n_testable,
+        "shared_reference_chromosomes": n_shared if two_sided else "NA",
+        "testable_reference_chromosomes": n_testable if two_sided else "NA",
         "shared_chromosome_fraction": fmt(n_shared / n_testable if n_testable else None),
     }, profile
 
@@ -440,8 +457,8 @@ def run_validation(pair_dir, paths, nodes, tree, groups, genomes, aliases, mappi
                         targets.pop(species, None)
                     writers["selection"].writerow((node, "target", species, side, "", "yes" if keep else "no",
                         reason, *chr_stats(chromosomes, species), n_families, "", ""))
-            references = plan_branch(tree, branch, targets, groups, genomes, aliases, chromosomes, cache, opts,
-                                     writers["selection"])
+            references, has_usable_outgroup = plan_branch(tree, branch, targets, groups, genomes, aliases,
+                                                         chromosomes, cache, opts, writers["selection"])
             ancestors = confirmed_ancestors(tree, node, profiles)
             report, profile = validate_branch(node, references, targets, opts, writers, pool, match_contexts, ancestors)
             status = report["status"]
@@ -462,7 +479,8 @@ def run_validation(pair_dir, paths, nodes, tree, groups, genomes, aliases, mappi
                 report.update(local_check=local_check, local_matches=len(matches), local_target_pairs=format_pairs(matches))
             report.update(left_eligible_targets=side_counts["left"], right_eligible_targets=side_counts["right"],
                           selected_references=",".join(r.species for r in references),
-                          two_sided_references=sum(len(r.sides) == 2 for r in references))
+                          input_usable=has_usable_outgroup and any(s in usable for s in branch.left)
+                          and any(s in usable for s in branch.right))
             reports[node] = report
             LOG.info("WGD %s: %s | %d tested ingroup–outgroup combinations | local collinearity matches: %s",
                      node, status, report["tested_target_reference_combinations"], report["local_matches"])

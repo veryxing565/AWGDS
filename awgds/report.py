@@ -77,6 +77,7 @@ class RunPaths:
 
 
 WGD_FIELDS = (
+    "result", "diagnostic", "significant_correspondences", "independent_reference",
     "status", "selected_references", "tested_target_reference_combinations",
     "positive_target_reference_combinations", "reference_coverage", "best_reference",
     "shared_reference_chromosomes", "testable_reference_chromosomes", "shared_chromosome_fraction",
@@ -84,6 +85,34 @@ WGD_FIELDS = (
     "local_check", "local_matches", "positive_pairs", "local_target_pairs",
     "macro_status", "ancestor_nodes", "distinct_reference_chromosomes",
 )
+
+
+def wgd_outcome(evidence):
+    """Report a binary WGD decision for branches with two-sided tests."""
+    status = evidence["status"]
+    if status == "shared_macrosynteny":
+        diagnostic = ("independent_threshold_met" if evidence.get("ancestor_nodes", "NA") != "NA"
+                      else "shared_threshold_met")
+        return "detected", diagnostic
+    if status == "ancestral_macrosynteny":
+        return "not_detected", "ancestral_signal"
+    if status == "unresolved_nested_signal":
+        return "not_detected", "nested_signal_unresolved"
+    skipped = {
+        "not_scored": "adi_not_scored", "not_recommended": "adi_below_threshold",
+        "validation_disabled": "validation_disabled", "pending": "validation_pending",
+    }
+    if status in skipped:
+        return "NA", skipped[status]
+    if evidence.get("input_usable") is False:
+        return "NA", "unusable_input"
+    if not evidence["tested_target_reference_combinations"]:
+        return "NA", "no_eligible_comparison"
+    if not evidence["two_sided_references"]:
+        return "NA", "one_sided_coverage"
+    if not evidence["significant_correspondences"]:
+        return "not_detected", "no_significant_correspondence"
+    return "not_detected", "shared_below_threshold"
 
 
 def read_scores(path):
@@ -114,5 +143,7 @@ def write_summary(path, columns, rows, validation=None, awaiting="pending"):
             if evidence is None:
                 status = {"no": "not_recommended", "yes": awaiting}.get(row["recommended"], "not_scored")
                 evidence = {"status": status}
+            result, diagnostic = wgd_outcome(evidence)
+            evidence = {**evidence, "result": result, "diagnostic": diagnostic}
             out.writerow((*[row[k] for k in columns], *[evidence.get(k, "NA") for k in WGD_FIELDS]))
     temp.replace(path)

@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
+from awgds.report import wgd_outcome
 from awgds.wgd import matched_resampling
 from awgds.wgd_linkage import linkage_test, phase_agreement, rng_for
 from fixture import CLADES, LABELLED, SPECIES, write
@@ -77,6 +78,17 @@ def table(path):
         return list(csv.DictReader(f, delimiter="\t"))
 
 
+class WgdOutcomeTests(unittest.TestCase):
+    def test_zero_significant_correspondences_after_two_sided_tests(self):
+        evidence = {"status": "no_broad_linkage_detected", "input_usable": True,
+                    "tested_target_reference_combinations": 8, "two_sided_references": 4,
+                    "significant_correspondences": 0}
+        self.assertEqual(wgd_outcome(evidence), ("not_detected", "no_significant_correspondence"))
+        self.assertEqual(wgd_outcome({**evidence, "two_sided_references": 0}), ("NA", "one_sided_coverage"))
+        self.assertEqual(wgd_outcome({**evidence, "tested_target_reference_combinations": 0}),
+                         ("NA", "no_eligible_comparison"))
+
+
 class ValidationTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -135,7 +147,8 @@ class ValidationTests(unittest.TestCase):
         self.awgds("validate", self.run_dir, "-o", out, "--wgd-permutations", 99,
                    "--wgd-min-shared-chromosomes", 4, "--wgd-max-references", 2)
         result, = [x for x in table(out / "summary.tsv") if x["recommended"] == "yes"]
-        self.assertEqual(result["wgd_status"], "insufficient_data")
+        self.assertEqual(result["wgd_result"], "not_detected")
+        self.assertEqual(result["wgd_diagnostic"], "shared_below_threshold")
         self.assertEqual(result["wgd_local_check"], "local_signal_detected")
         self.assertEqual(result["wgd_local_target_pairs"], "Taxon_A|Taxon_B")
         local, = table(out / "chromosome_tests/local_collinearity.tsv")
@@ -157,6 +170,8 @@ class ValidationTests(unittest.TestCase):
         self.awgds("validate", self.run_dir, "-o", out, "--chromosome-info", info, "--wgd-permutations", 99)
         result, = [x for x in table(out / "summary.tsv") if x["recommended"] == "yes"]
         self.assertEqual(result["wgd_status"], "insufficient_data")
+        self.assertEqual(result["wgd_result"], "NA")
+        self.assertEqual(result["wgd_diagnostic"], "unusable_input")
         self.assertEqual(result["wgd_right_eligible_targets"], "0")
         inventory = {x["species"]: x for x in table(out / "chromosome_tests/species_selection.tsv")}
         self.assertEqual(inventory["Taxon_B"]["reason"], "fewer_than_two_annotated_chromosomes")
@@ -238,8 +253,11 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(scores["N2"]["wgd_distinct_reference_chromosomes"], "3")
         comparable = [row for row in table(out / "chromosome_tests/shared_chromosome_correspondences.tsv")
                       if row["node"] == "N2" and row["reference"] == "Taxon_E"]
-        self.assertEqual(len(comparable), 3)
-        self.assertEqual({row["phase_consistent_families"] for row in comparable}, {"18"})
+        independent = [row for row in comparable if row["independent"] == "1"]
+        self.assertEqual(len(independent), 3)
+        self.assertEqual({row["reference_chromosome"] for row in comparable},
+                         {row["reference_chromosome"] for row in independent})
+        self.assertEqual({row["passes"] for row in independent}, {"1"})
 
     def test_each_family_counts_one_even_with_ambiguous_pairs(self):
         families = {f"g{i}" for i in range(40)}

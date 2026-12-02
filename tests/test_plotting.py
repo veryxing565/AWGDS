@@ -10,7 +10,8 @@ import unittest
 
 from awgds.io import open_text, read_table
 from awgds.phylogeny import SpeciesTree
-from awgds.plotting import archived_trees, choose_trio, genome_labels, prepare_chromosomes, prepare_tree
+from awgds.plotting import (PhaseMatch, archived_trees, choose_trio, chromosome_links, classify_independent_matches,
+                            genome_labels, prepare_chromosomes, prepare_tree, write_chromosome_panel)
 from awgds.report import RunPaths
 from awgds.wgd import LINK_FIELDS, TEST_FIELDS
 from fixture import LABELLED, SPECIES, write
@@ -90,9 +91,43 @@ class PlottingTests(unittest.TestCase):
         targets = {"Outgroup": {"left": {"Left1": 50, "Left2": 10}, "right": {"Right": 30}}}
         significant = {("Outgroup", "Left1"): {"a", "b", "c"}, ("Outgroup", "Left2"): {"a"},
                        ("Outgroup", "Right"): {"a", "b", "c"}}
-        shared = {("Outgroup", "Left2", "Right"): {"a": ({"a1", "a2"}, {"b1", "b2"}, 3)}}
+        shared = {("Outgroup", "Left2", "Right"): {"a": [PhaseMatch(frozenset(("a1", "a2")),
+                                                                   frozenset(("b1", "b2")), 3)]}}
         self.assertEqual(choose_trio(targets, significant, shared, False), ("Outgroup", "Left2", "Right"))
         self.assertEqual(choose_trio(targets, significant, {}, False), ("Outgroup", "Left1", "Right"))
+
+    def test_chromosome_uses_highest_eligible_category(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "links.tsv"
+            shared = PhaseMatch(frozenset(("A1", "A2")), frozenset(("B1", "B2")), 3, False)
+            independent = PhaseMatch(frozenset(("A1", "A3")), frozenset(("B1", "B3")), 3, True)
+            trio = ("R", "A", "B")
+            pairs = {"R1": [shared, independent]}
+            rows = [("A", "left", "R1", "A1", "A2", "1"), ("A", "left", "R1", "A1", "A3", "1"),
+                    ("B", "right", "R1", "B1", "B2", "1"), ("B", "right", "R1", "B1", "B3", "1"),
+                    ("A", "left", "R2", "A2", "A4", "1"), ("B", "right", "R3", "B4", "B5", "0")]
+            with open_text(path, "w") as stream:
+                writer = DictWriter(stream, LINK_FIELDS, delimiter="\t", lineterminator="\n")
+                writer.writeheader()
+                for target, side, ref, first, second, significant in rows:
+                    writer.writerow(dict(node="N2", reference="R", target=target, daughter_side=side,
+                                         reference_chromosome=ref, target_chromosome_1=first,
+                                         target_chromosome_2=second, significant=significant))
+            for parents, expected in ((("N1",), "3"), ((), "2")):
+                phased = {"N2": {trio: {"R1": list(pairs["R1"])}}}
+                classify_independent_matches(phased, {"N2": parents}, {"N1": {}})
+                links = chromosome_links(path, {"N2": (trio, phased["N2"][trio])})["N2"]
+                out = Path(tmp) / ("with_ancestor" if parents else "without_ancestor")
+                write_chromosome_panel(out, "N2", trio, phased["N2"][trio], links,
+                                       {"R": "R", "A": "A", "B": "B"}, {"B": {"B4"}})
+                levels = {(r["row"], r["chromosome"]): r["level"] for r in
+                          read_table(out / "chromosomes.tsv", ("row", "chromosome", "level"))}
+                self.assertEqual(levels["reference", "R1"], expected)
+                self.assertEqual(levels["left", "A1"], expected)
+                self.assertEqual(levels["left", "A2"], "2")
+                self.assertEqual(levels["left", "A4"], "1")
+                self.assertEqual(levels["right", "B4"], "0")
+                self.assertNotIn(("right", "B5"), levels)
 
     def test_genome_labels_remove_fasta_suffixes(self):
         with TemporaryDirectory() as tmp:

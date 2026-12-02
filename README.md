@@ -31,7 +31,7 @@ awgds --version
 awgds --help
 ```
 
-For a downloaded release wheel, run `python -m pip install ./awgds-0.3.3-py3-none-any.whl` in your selected Python environment. `python -m awgds` is equivalent to the `awgds` command.
+For a downloaded release wheel, run `python -m pip install ./awgds-0.3.6-py3-none-any.whl` in your selected Python environment. `python -m awgds` is equivalent to the `awgds` command.
 
 | Analysis | External executables |
 | --- | --- |
@@ -101,7 +101,7 @@ The default midpoint root keeps all patristic distances. Supply one `--outgroup 
 
 **Chromosome correspondence.** The default export draws one figure per branch with final shared macrosynteny and a drawable comparison. When the run has no such status, the export draws the highest-ranked branch with drawable comparisons. Each panel displays the node name. The best recorded trio for a branch consists of one species from each daughter lineage and the outgroup between them. Trios are ranked by the number of reference chromosomes with passing shared evidence for the exact trio, then the sum of their phase-consistent families, followed by significant chromosome coverage across both sides. The selection uses the archived evidence, which retains one best shared comparison per reference chromosome. Dark connections identify the exact pairs in its shared evidence and lighter connections show the other significant pairs. Chromosome bars are schematic.
 
-By default each row contains chromosomes with a significant link in the selected trio. `--all-chromosomes` includes all mapped chromosomes in the three genomes and shows recorded links below the significance criteria as thin dashed grey lines. Each row displays a single genome name from the FASTA filename with its FASTA and optional gzip extensions removed. To supply your own genome names, pass `--genome-labels FILE.tsv` with the columns `species` and `genome_id`. To draw a single branch, use `--node NODE`.
+By default each row contains chromosomes with a significant link in the selected trio. `--all-chromosomes` also displays mapped chromosomes with no significant correspondence. Chromosomes take their highest supported category in this order: independently shared, shared, corresponding, and no correspondence. Independently shared chromosomes are shown when a confirmed descendant WGD has corresponding evidence distinct from a confirmed ancestor WGD. To use custom genome names, pass `--genome-labels FILE.tsv` with the columns `species` and `genome_id`. To draw a single branch, use `--node NODE`.
 
 ## Teleost 3R example
 
@@ -141,6 +141,9 @@ awgds plot examples/teleost_3r/ --figure chromosomes --node N2
 | `density_unit`, `clock_density_<name>` | Unit and median retained duplication density for each clock |
 | `adi_raw`, `adi_percent`, `recommended` | ADI, its relative 0–100 scale and whether the branch is an ADI candidate |
 | `global_ratio`, `neighbor_ratio` | Conservative ratios against the whole-tree and neighboring-branch backgrounds |
+| `wgd_result`, `wgd_diagnostic` | WGD chromosome evidence (`detected`, `not_detected`, or `NA`) and its fixed reason code |
+| `wgd_significant_correspondences` | Sum of significant chromosome correspondences across tested ingroup–outgroup combinations |
+| `wgd_independent_reference` | Reference used for the maximum number of independent shared chromosomes, when applicable |
 | `wgd_status`, `wgd_macro_status` | Final validation outcome and the within-branch chromosome outcome before ancestor comparison |
 | `wgd_ancestor_nodes`, `wgd_distinct_reference_chromosomes` | Ancestor branches considered and the largest number of reference chromosomes with distinct two-sided support in any one reference |
 | `wgd_selected_references` | Selected outgroup species |
@@ -150,7 +153,15 @@ awgds plot examples/teleost_3r/ --figure chromosomes --node N2
 | `wgd_two_sided_references`, `wgd_left_eligible_targets`, `wgd_right_eligible_targets` | Availability of comparisons across the daughter split |
 | `wgd_local_check`, `wgd_local_matches`, `wgd_local_target_pairs` | Local collinearity check status, match count and species pairs on opposite sides of the branch |
 
-In `wgd_status`, `shared_macrosynteny` identifies branches retained as WGD candidates after ancestor comparison. `ancestral_macrosynteny` identifies branches whose matching links to the same ancestor reach the chromosome threshold and whose distinct links fall below it. `unresolved_nested_signal` identifies nested branches that pass the within-branch test and lack enough comparable evidence to reach either threshold. The within-branch evidence remains available for both nested statuses.
+`detected` indicates that the applicable shared or independent chromosome threshold was met. `not_detected` indicates that two-sided comparisons were tested but the chromosome evidence did not support a WGD on the focal branch. This includes tests with zero significant correspondences. `NA` indicates that the chromosome test was skipped or could not assess both daughter lineages against a common reference. See `wgd_diagnostic` for the reason and the numeric columns for counts. An observed zero is recorded as `0`.
+
+| `wgd_result` | Allowed `wgd_diagnostic` values |
+| --- | --- |
+| `detected` | `shared_threshold_met`, `independent_threshold_met` |
+| `not_detected` | `no_significant_correspondence`, `shared_below_threshold`, `ancestral_signal`, `nested_signal_unresolved` |
+| `NA` | `adi_not_scored`, `adi_below_threshold`, `validation_disabled`, `validation_pending`, `unusable_input`, `no_eligible_comparison`, `one_sided_coverage` |
+
+In the legacy column `wgd_status`, `shared_macrosynteny` identifies branches retained as WGD candidates after ancestor comparison. `ancestral_macrosynteny` identifies branches whose matching links to the same ancestor reach the chromosome threshold and whose distinct links fall below it. `unresolved_nested_signal` identifies nested branches that pass the within-branch test and lack enough comparable evidence to reach either threshold. The within-branch evidence remains available for both nested statuses.
 
 `no_broad_linkage_detected` means an eligible comparison fell below the within-branch coverage criterion. `insufficient_data` records limited chromosome or anchor coverage. `not_recommended`, `not_scored` and `validation_disabled` identify branches outside the validation run. `pending` marks a saved ADI checkpoint while validation is in progress or incomplete. A local check with zero matches has `0` in its match column. A skipped local check has `NA`.
 
@@ -201,7 +212,7 @@ results/
 | `chromosome_tests/species_selection.tsv` and `chromosome_tests/chromosomes.tsv` | Ingroup and outgroup selection and the sequence-to-chromosome assignments |
 | `chromosome_tests/ingroup_outgroup_tests.tsv` | Orthogroup anchor counts, eligibility and counts of significant correspondences for each species comparison |
 | `chromosome_tests/chromosome_correspondences.tsv.gz` | One reference chromosome and two ingroup chromosomes per correspondence, with observed weight, max-adjusted permutation P-value and significance |
-| `chromosome_tests/shared_chromosome_correspondences.tsv` | Correspondences on both sides of a branch with matching duplication events and A/B copy orientation |
+| `chromosome_tests/shared_chromosome_correspondences.tsv` | Correspondences on both sides with matching duplication events and A/B copy orientation, plus an independent comparison when separately supported |
 | `chromosome_tests/outgroup_summary.tsv` | Testable and shared reference chromosomes, overlap with ancestor branches and support for distinct correspondences |
 | `chromosome_tests/local_collinearity.tsv` | Matched short collinear chains, including node, species, ranges and duplication events. Created when the local check runs |
 | `chromosome_tests/matched_orthogroups.tsv` | Optional comparisons across branches after matching the number of orthogroups |
@@ -440,3 +451,7 @@ python -m unittest discover -s tests -v
 ## Citation
 
 Record the AWGDS version or commit, the command line and the saved `run.json` when reporting results. Cite the methods used for the underlying analyses. [OrthoFinder](https://doi.org/10.1186/s13059-019-1832-y) · [DIAMOND](https://doi.org/10.1038/s41592-021-01101-x) · [Comparative macrosynteny](https://pmc.ncbi.nlm.nih.gov/articles/PMC7145513/) · [NIST boxplot fences](https://www.itl.nist.gov/div898/handbook/prc/section1/prc16.htm)
+
+## License
+
+AWGDS source code is available under the [MIT License](LICENSE).

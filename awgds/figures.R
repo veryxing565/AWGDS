@@ -186,7 +186,10 @@ plot_chromosomes <- function(panel) {
   links <- inputs("links", directory)
   node <- sub("^chromosome_correspondence_", "", panel)
   rows <- c(left = 4.78, reference = 2.62, right = 0.46)
-  fills <- c(left = palette[["blue"]], reference = palette[["ink"]], right = palette[["red"]])
+  fills <- c("3" = palette[["red"]], "2" = palette[["blue"]],
+             "1" = palette[["pale_blue"]], "0" = palette[["grey"]])
+  legend_labels <- c("3" = "Independently shared", "2" = "Shared",
+                     "1" = "Corresponding", "0" = "No correspondence")
   height <- 5.55
   slot <- max(0.275, 0.064 + 0.059 * max(nchar(chrom$chromosome)))
   bar_width <- slot - 0.045
@@ -197,7 +200,7 @@ plot_chromosomes <- function(panel) {
   for (side in c("reference", "left", "right")) {
     ids <- group[[side]]$chromosome
     if (side != "reference") {
-      positive <- links[links$side == side & links$level != "0", , drop = FALSE]
+      positive <- links[links$side == side, , drop = FALSE]
       associated <- split(positions$reference[positive$ref], positive$target)
       centers <- vapply(ids, function(id) {
         if (id %in% names(associated)) mean(associated[[id]]) else Inf
@@ -212,20 +215,17 @@ plot_chromosomes <- function(panel) {
 
   draw <- function() {
     canvas(width, height)
-    lv <- unique(links$level)
-    legends <- c("2" = "Shared support", "1" = "Other significant link", "0" = "Below threshold")
-    keys <- intersect(c("2", "1", "0"), lv)
     legend_y <- height - 0.29
     label(0.40, legend_y, node, 11, face = "bold")
-    next_key <- legend_row(0.76 + text_width(node, 11), legend_y, legends[keys],
-                          c("2" = palette[["blue"]], "1" = palette[["pale_blue"]], "0" = palette[["edge"]])[keys],
-                          ifelse(keys == "0", 2, 1), ifelse(keys == "2", 2.0, 1.1))
-    if (any(chrom$significant == "0")) {
+    next_key <- 0.76 + text_width(node, 11)
+    keys <- if (any(chrom$level == "3")) c("3", "2", "1", "0") else c("2", "1", "0")
+    for (i in keys) {
       grid.rect(native(next_key + 0.125), native(legend_y), width = native(0.25), height = native(0.1),
-                gp = gpar(fill = palette[["grey"]], col = NA))
-      label(next_key + 0.32, legend_y, "No significant link", 8.5, palette[["muted"]])
+                gp = gpar(fill = fills[i], col = NA))
+      label(next_key + 0.32, legend_y, legend_labels[i], 8.5, palette[["muted"]])
+      next_key <- next_key + 0.55 + text_width(legend_labels[i], 8.5)
     }
-    for (level in c("0", "1", "2")) {
+    for (level in c("1", "2", "3")) {
       for (side in c("left", "right")) {
         pair <- links[links$side == side & links$level == level, , drop = FALSE]
         if (!nrow(pair)) next
@@ -237,22 +237,19 @@ plot_chromosomes <- function(panel) {
         adjust <- (y1 - y0) * 0.48
         cx <- as.vector(rbind(x0, x0, x1, x1))
         cy <- rep(c(y0, y0 + adjust, y1 - adjust, y1), times = nrow(pair))
-        col <- switch(level, "0" = "#C6CFDB", "1" = if (side == "left") palette[["pale_blue"]] else
-                        palette[["pale_red"]], "2" = fills[side])
         grid.bezier(native(cx), native(cy), id = rep(seq_len(nrow(pair)), each = 4),
-                    gp = gpar(col = col, lwd = c("0" = 0.45, "1" = 1.15, "2" = 2.05)[level],
-                              lty = if (level == "0") 2 else 1,
-                              alpha = if (level == "0") 0.60 else 0.89))
+                    gp = gpar(col = fills[level], lwd = c("1" = 1.15, "2" = 2.05, "3" = 2.40)[level],
+                              alpha = 0.89))
       }
     }
     for (side in names(rows)) {
       data <- group[[side]]
       cx <- positions[[side]][data$chromosome]
       cy <- rows[side]
-      matched <- data$significant == "1"
       grid.rect(native(cx), native(cy), width = native(bar_width), height = native(0.232),
-                gp = gpar(fill = ifelse(matched, fills[side], palette[["grey"]]), col = NA))
-      label(cx, cy, data$chromosome, 7.9, ifelse(matched, "white", palette[["ink"]]), "center", "bold")
+                gp = gpar(fill = fills[data$level], col = NA))
+      label(cx, cy, data$chromosome, 7.9,
+            ifelse(data$level %in% c("2", "3"), "white", palette[["ink"]]), "center", "bold")
       label(0.40, cy, data$genome_label[1], 10.2, face = "bold")
     }
     popViewport()

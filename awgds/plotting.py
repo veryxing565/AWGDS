@@ -1,6 +1,7 @@
 """Prepare saved AWGDS results for the independent R graphics command."""
 
 from collections import defaultdict
+from dataclasses import dataclass, replace
 from itertools import product
 import json
 import math
@@ -15,11 +16,19 @@ from .cli_help import CommandParser
 from .io import InputError, SPECIES_NAME, executable, open_text, read_table, tsv_writer
 from .phylogeny import SpeciesTree, UNIT_TO_MYR, dated_edge_lengths, natural, parse_tree_file, tip_names
 from .report import RunPaths
-from .wgd import LINK_FIELDS, SHARED_FIELDS, TEST_FIELDS
+from .wgd import LINK_FIELDS, SHARED_FIELDS, TEST_FIELDS, compare_link_to_ancestors
 
 
 class FigureUnavailable(InputError):
     """A completed run did not produce the inputs for this figure."""
+
+
+@dataclass(frozen=True)
+class PhaseMatch:
+    left_pair: frozenset[str]
+    right_pair: frozenset[str]
+    families: int
+    independent: bool | None = None
 
 
 def parser():
@@ -46,7 +55,7 @@ def parser():
     chromosomes = p.add_argument_group("Chromosome correspondence")
     chromosomes.add_argument("--node", metavar="NODE", help="draw a single chromosome panel for this branch")
     chromosomes.add_argument("--all-chromosomes", action="store_true",
-                             help="include all archived chromosomes and correspondences below significance")
+                             help="include archived chromosomes with no significant correspondence")
     chromosomes.add_argument("--genome-labels", metavar="TSV", type=Path,
                              help="override display names with species and genome_id columns")
     return p
@@ -219,6 +228,12 @@ def age_interval(older, younger):
     return f"{b}-{a} Ma"
 
 
+def wgd_detected(row):
+    if "wgd_result" in row:
+        return row["wgd_result"] == "detected"
+    return row.get("wgd_status") == "shared_macrosynteny"
+
+
 def prepare_tree(stage, paths, report, scores, opts):
     source, metadata = dating_source(paths, report, opts.source_run)
     clock = saved_clock(metadata, opts.clock)
@@ -250,11 +265,13 @@ def prepare_tree(stage, paths, report, scores, opts):
     labels = {}
     for node, row in scores.items():
         status = row.get("wgd_status")
-        if status in {"ancestral_macrosynteny", "unresolved_nested_signal"}:
+        detected = wgd_detected(row)
+        if row.get("wgd_diagnostic") in {"ancestral_signal", "nested_signal_unresolved"} or (
+                "wgd_diagnostic" not in row and status in {"ancestral_macrosynteny", "unresolved_nested_signal"}):
             continue
-        if row["recommended"] != "yes" and status != "shared_macrosynteny":
+        if row["recommended"] != "yes" and not detected:
             continue
-        kind = "wgd" if status == "shared_macrosynteny" else "candidate"
+        kind = "wgd" if detected else "candidate"
         adi = float(row["adi_raw"])
         if not math.isfinite(adi):
             raise InputError(f"Invalid ADI for {node}.")
@@ -279,18 +296,39 @@ def prepare_tree(stage, paths, report, scores, opts):
     return {"time_tree": f"Time tree: {clock['name']} ({opts.rooting}; {len(files)} saved tree(s), {scale})"}
 
 
-def phase_support(path, nodes):
+def phase_support(path, nodes, minimum_events):
     """Keep the exact passing pairs reported for each branch and species trio."""
-    result = defaultdict(lambda: defaultdict(dict))
+    result = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     if path.is_file():
-        for row in read_table(path, SHARED_FIELDS):
-            if row["node"] in nodes and row["passes"] == "1":
-                trio = row["reference"], row["left_target"], row["right_target"]
-                result[row["node"]][trio][row["reference_chromosome"]] = (
-                    frozenset((row["left_chromosome_1"], row["left_chromosome_2"])),
-                    frozenset((row["right_chromosome_1"], row["right_chromosome_2"])),
-                    int(row["phase_consistent_families"]))
+        for row in read_table(path, SHARED_FIELDS[:-2]):
+            if row["node"] not in nodes:
+                continue
+            families = int(row["phase_consistent_families"])
+            if row.get("passes", str(int(families >= minimum_events))) != "1":
+                continue
+            trio = row["reference"], row["left_target"], row["right_target"]
+            result[row["node"]][trio][row["reference_chromosome"]].append(PhaseMatch(
+                frozenset((row["left_chromosome_1"], row["left_chromosome_2"])),
+                frozenset((row["right_chromosome_1"], row["right_chromosome_2"])),
+                families, row["independent"] == "1" if "independent" in row else None))
     return result
+
+
+def classify_independent_matches(phased, ancestors, profiles):
+    """Gate independence on accepted branches, checking archived pairs when needed."""
+    for node, parents in ancestors.items():
+        evidence = {parent: profiles[parent] for parent in parents}
+        for (reference, left, right), chromosomes in phased[node].items():
+            for chromosome, matches in chromosomes.items():
+                for index, match in enumerate(matches):
+                    independent = match.independent
+                    if not parents:
+                        independent = False
+                    elif independent is None:
+                        independent = all(compare_link_to_ancestors(
+                            evidence, reference, chromosome, species, pair)[1]
+                            for species, pair in ((left, match.left_pair), (right, match.right_pair)))
+                    matches[index] = replace(match, independent=independent)
 
 
 def choose_trio(targets, significant, phased, allow_unlinked):
@@ -302,7 +340,9 @@ def choose_trio(targets, significant, phased, allow_unlinked):
                 continue
             trio = ref, left, right
             support = phased.get(trio, {})
-            key = (len(support), sum(item[2] for item in support.values()), len(first & second),
+            independent = sum(any(match.independent for match in matches) for matches in support.values())
+            key = (independent, len(support),
+                   sum(max(match.families for match in matches) for matches in support.values()), len(first & second),
                    min(len(first), len(second)), len(first | second),
                    min(sides["left"][left], sides["right"][right]))
             if strength is None or key > strength:
@@ -329,7 +369,7 @@ def genome_labels(paths, species_names, override):
             for species, label in labels.items()}
 
 
-def chromosome_links(path, selected, all_chromosomes):
+def chromosome_links(path, selected):
     """Expand each tested one-to-two association to two connections for its branch."""
     links = {node: {} for node in selected}
     for row in read_table(path, LINK_FIELDS):
@@ -340,21 +380,20 @@ def chromosome_links(path, selected, all_chromosomes):
         side, target = row["daughter_side"], row["target"]
         if row["reference"] != ref or (side, target) not in (("left", left), ("right", right)):
             continue
-        significance = row["significant"] == "1"
-        if not all_chromosomes and not significance:
+        if row["significant"] != "1":
             continue
         reference = row["reference_chromosome"]
         pair = frozenset((row["target_chromosome_1"], row["target_chromosome_2"]))
-        phase = phased.get(reference)
-        shared = significance and phase is not None and pair == phase[int(side == "right")]
-        level = 2 if shared else int(significance)
+        level = max((3 if match.independent else 2
+                     for match in phased.get(reference, ())
+                     if pair == (match.left_pair if side == "left" else match.right_pair)), default=1)
         for chromosome in pair:
             key = side, reference, chromosome
             links[node][key] = max(links[node].get(key, 0), level)
     return links
 
 
-def prepare_chromosomes(stage, paths, _report, scores, opts):
+def prepare_chromosomes(stage, paths, report, scores, opts):
     tests, links, chromosomes = (paths.chromosome_table(k) for k in ("tests", "links", "chromosomes"))
     if opts.node and opts.node not in scores:
         raise InputError(f"Unknown scored branch {opts.node!r} in {paths.summary}.")
@@ -362,7 +401,7 @@ def prepare_chromosomes(stage, paths, _report, scores, opts):
         raise FigureUnavailable("The run has no saved chromosome-validation tables.")
     ranked = sorted(scores, key=lambda n: -float(scores[n]["adi_raw"])
                     if scores[n]["recommended"] == "yes" else math.inf)
-    wgd_nodes = [node for node in ranked if scores[node].get("wgd_status") == "shared_macrosynteny"]
+    wgd_nodes = [node for node in ranked if wgd_detected(scores[node])]
     order = [opts.node] if opts.node else wgd_nodes or ranked
     nodes = set(order)
     if any(not SPECIES_NAME.fullmatch(node) for node in nodes):
@@ -371,11 +410,25 @@ def prepare_chromosomes(stage, paths, _report, scores, opts):
     for row in read_table(tests, TEST_FIELDS):
         if row["node"] in nodes and row["status"] == "tested":
             targets[row["node"]][row["reference"]][row["daughter_side"]][row["target"]] = int(row["anchored_families"])
+    ancestors = {node: tuple(parent for parent in scores[node].get("wgd_ancestor_nodes", "").split(",")
+                            if parent in wgd_nodes) if node in wgd_nodes else () for node in nodes}
+    ancestor_nodes = {parent for parents in ancestors.values() for parent in parents}
+    minimum = int(report.get("configuration", {}).get("wgd_min_shared_events", 3))
+    phased = phase_support(paths.chromosome_table("shared"), nodes | ancestor_nodes, minimum)
+    ancestor_references = {node: {(trio[0], chromosome) for trio, matches in phased[node].items()
+                                  for chromosome in matches} for node in ancestor_nodes}
+    profiles = defaultdict(lambda: defaultdict(set))
     significant = defaultdict(lambda: defaultdict(set))
     for row in read_table(links, LINK_FIELDS):
-        if row["node"] in nodes and row["significant"] == "1":
-            significant[row["node"]][row["reference"], row["target"]].add(row["reference_chromosome"])
-    phased = phase_support(paths.chromosome_table("shared"), nodes)
+        if row["significant"] != "1":
+            continue
+        node, reference, target, chromosome = (row[k] for k in ("node", "reference", "target", "reference_chromosome"))
+        if node in nodes:
+            significant[node][reference, target].add(chromosome)
+        if (reference, chromosome) in ancestor_references.get(node, ()):
+            profiles[node][reference, target, chromosome].add(
+                frozenset((row["target_chromosome_1"], row["target_chromosome_2"])))
+    classify_independent_matches(phased, ancestors, profiles)
     selected = {}
     requirement = "tested comparisons" if opts.all_chromosomes else "significant links"
     for node in order:
@@ -391,7 +444,7 @@ def prepare_chromosomes(stage, paths, _report, scores, opts):
         branch = f" at {opts.node}" if opts.node else ""
         raise FigureUnavailable(f"No trio with {requirement} on both daughter sides{branch}.")
 
-    connections = chromosome_links(links, selected, opts.all_chromosomes)
+    connections = chromosome_links(links, selected)
     species_names = {species for trio, _ in selected.values() for species in trio}
     labels = genome_labels(paths, species_names, opts.genome_labels)
     mapped = defaultdict(set)
@@ -424,16 +477,15 @@ def write_chromosome_panel(folder, node, trio, phased, connections, labels, mapp
     if not all(groups.values()):
         raise FigureUnavailable("No drawable chromosome rows.")
 
-    significant_counts = {side: set() for side in groups}
+    levels = {side: defaultdict(int) for side in groups}
     for (side, ref_chr, target_chr), level in connections.items():
-        if level:
-            significant_counts["reference"].add(ref_chr)
-            significant_counts[side].add(target_chr)
+        levels["reference"][ref_chr] = max(levels["reference"][ref_chr], level)
+        levels[side][target_chr] = max(levels[side][target_chr], level)
     folder.mkdir()
     with open_text(folder / "chromosomes.tsv", "w") as f:
-        out = tsv_writer(f, ("row", "genome_label", "chromosome", "significant"))
+        out = tsv_writer(f, ("row", "genome_label", "chromosome", "level"))
         for side, species in rows:
-            out.writerows((side, labels[species], chrom, int(chrom in significant_counts[side]))
+            out.writerows((side, labels[species], chrom, levels[side][chrom])
                           for chrom in sorted(groups[side], key=natural))
     with open_text(folder / "links.tsv", "w") as f:
         tsv_writer(f, ("side", "ref", "target", "level")).writerows((*key, level)

@@ -1,12 +1,14 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "awgds"
-version = "0.3.3"
+version = "0.3.6"
 description = "Ancient Whole-Genome Duplication Search: rank internal branches and test their chromosome evidence."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = ["biopython>=1.81", "numpy>=1.24", "threadpoolctl>=3.1"]
 
