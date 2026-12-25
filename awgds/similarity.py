@@ -61,13 +61,17 @@ def read_chromosome_info(path, genomes):
             filename, seqid, *alias = fields
             species = file_key(filename.replace("\\", "/"))
             if species not in genomes or seqid not in genomes[species].replicons:
-                raise InputError(f"{path}:{line_no}: unknown genome or FASTA sequence: {filename}/{seqid}.")
+                raise InputError(f"{path}:{line_no}: unknown species or GFF sequence: {filename}/{seqid}.")
             if seqid in result[species]:
                 raise InputError(f"{path}:{line_no}: repeated sequence: {species}/{seqid}.")
             chromosome = alias[0] if alias else seqid
             result[species][seqid] = "" if chromosome.casefold() in {".", "na", "unplaced"} else chromosome
     if not any(any(x.values()) for x in result.values()):
         raise InputError(f"{path}: no chromosomes were listed.")
+    missing = [s for s, rows in result.items() if not any(rows.values())]
+    if missing:
+        LOG.warning("No assigned chromosomes for %s. These species cannot contribute cross-chromosome pairs.",
+                    ", ".join(sorted(missing)))
     return result
 
 
@@ -107,29 +111,6 @@ def parse_hit(vals, path):
     return Hit(evalue, bitscore, *extras)
 
 
-def trusted_hits(path, species, allowed, opts):
-    collected = defaultdict(dict)
-    supplied, matched = 0, 0
-    for r in read_table(path, HIT_FIELDS[:5]):
-        s = r["species"]
-        if s not in species:
-            raise InputError(f"{path}: DIAMOND table has unknown species {s!r}.")
-        supplied += 1
-        a, b = r["gene1"].strip(), r["gene2"].strip()
-        key = pair_key(a, b)
-        if key not in allowed.get(s, ()):
-            continue
-        matched += 1
-        hit = parse_hit((r["evalue"], r["bitscore"], r.get("pident", ""),
-                         r.get("qcov", ""), r.get("scov", "")), path)
-        if key[0] != a:
-            hit = Hit(hit.evalue, hit.bitscore, hit.identity, hit.coverage_2, hit.coverage_1)
-        if pass_hit(hit, opts) and (key not in collected[s] or collected[s][key].priority < hit.priority):
-            collected[s][key] = hit
-    LOG.info("Reused DIAMOND hits: %d/%d supplied rows match potential pairs.", matched, supplied)
-    return collected
-
-
 def run_diamond(needed, allowed, folder, runner, opts, archives):
     """Search only proteins in potential A/B events, with both orientations available."""
     collected = {}
@@ -142,7 +123,7 @@ def run_diamond(needed, allowed, folder, runner, opts, archives):
             continue
         LOG.info("Checking protein similarity for %s (%d/%d; %d candidates)",
                  s, index, len(needed), len(genes))
-        sequences_by_id = {name: protein_sequence(archives, s, name, gene.model, gene.raw)
+        sequences_by_id = {name: protein_sequence(archives, s, name, gene.raw)
                            for name, gene in genes.items()}
         no_protein = [name for name, seq in sequences_by_id.items() if not seq]
         if no_protein:

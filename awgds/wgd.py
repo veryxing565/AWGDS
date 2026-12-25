@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from itertools import product
 
 from .io import InputError, LOG, open_text, read_table, tsv_writer
+from .multiplicity import SharedPatterns
 from .orthology import locate_annotation
 from .similarity import sequence_replicon
 from .statistics import fmt
@@ -27,7 +28,7 @@ LINK_FIELDS = ("node", "reference", "target", "daughter_side", "reference_chromo
 SHARED_FIELDS = ("node", "reference", "reference_chromosome", "left_target", "left_chromosome_1",
                  "left_chromosome_2", "right_target", "right_chromosome_1", "right_chromosome_2",
                  "shared_event_families", "phase_consistent_families", "swap_target_chromosomes",
-                 "common_events", "passes", "independent")
+                 "common_events", "passes", "independent", "combination_size")
 REFERENCE_FIELDS = ("node", "reference", "sister_depth", "left_targets_tested", "right_targets_tested",
                     "testable_reference_chromosomes", "shared_reference_chromosomes", "shared_chromosome_fraction",
                     "reference_chromosomes_shared_with_ancestors", "distinct_reference_chromosomes")
@@ -244,7 +245,13 @@ def compare_link_to_ancestors(profiles, reference, chromosome, target, pair):
     return matched, distinct
 
 
-def shared_links(node, ref, left, right, opts, writer, ancestors):
+def evidence_row(node, ref, chrom, sp1, hit1, sp2, hit2, shared, swap, events, supported, independent):
+    return (node, ref, chrom, sp1, *hit1.target_pair, sp2, *hit2.target_pair,
+            shared, len(events), int(swap), ";".join(f"{g}:{e}" for g, e in events),
+            int(supported), int(independent))
+
+
+def shared_links(node, ref, left, right, opts, patterns, ancestors):
     passed, inherited, distinct = set(), defaultdict(set), set()
     for chromosome in sorted(left.keys() & right.keys()):
         if ancestors:
@@ -272,6 +279,9 @@ def shared_links(node, ref, left, right, opts, writer, ancestors):
                 if left_distinct and right_distinct:
                     distinct.add(chromosome)
                     independent = True
+            if len(events) >= opts.wgd_min_shared_events and (not ancestors or independent):
+                patterns.add(evidence_row(node, ref, chromosome, sp1, hit1, sp2, hit2,
+                                          shared, swap, events, True, independent))
             match = (key, sp1, hit1, sp2, hit2, shared, swap, events, independent)
             if best is None or best[0] < key:
                 best = match
@@ -287,14 +297,13 @@ def shared_links(node, ref, left, right, opts, writer, ancestors):
             supported = len(events) >= opts.wgd_min_shared_events
             if supported:
                 passed.add(chromosome)
-            writer.writerow((node, ref, chromosome, sp1, *hit1.target_pair, sp2, *hit2.target_pair,
-                             shared, len(events), int(swap), ";".join(f"{g}:{e}" for g, e in events),
-                             int(supported), int(independent)))
+            patterns.original.append(evidence_row(node, ref, chromosome, sp1, hit1, sp2, hit2, shared, swap, events, supported, independent))
     return passed, inherited, distinct
 
 
 def validate_branch(node, references, targets, opts, writers, pool, match_contexts, ancestors):
     tested, positive, coverage = 0, [], []
+    patterns = SharedPatterns()
     per_reference = []
     profile = {}
     most_inherited = most_distinct = significant_count = 0
@@ -334,7 +343,7 @@ def validate_branch(node, references, targets, opts, writers, pool, match_contex
             writers["tests"].writerow((node, ref.species, c.species, c.side,
                 "tested" if eligible else c.status, len(c.families), len(c.reference_chromosomes),
                 len(c.target_pairs), n_pass))
-        found, inherited, distinct = shared_links(node, ref.species, *by_side, opts, writers["shared"], ancestors)
+        found, inherited, distinct = shared_links(node, ref.species, *by_side, opts, patterns, ancestors)
         # Keep significant links for every sampled target on the reference
         # chromosomes that have cross-daughter support at this branch.
         profile.update({(ref.species, target, chrom): pairs
@@ -365,7 +374,11 @@ def validate_branch(node, references, targets, opts, writers, pool, match_contex
         status = ("ancestral_macrosynteny" if most_inherited >= opts.wgd_min_shared_chromosomes
                   else "unresolved_nested_signal")
     n_shared, n_testable, _, best_ref = best or (0, 0, 0, "")
+    if status == "shared_macrosynteny":
+        LOG.info("Assessing chromosome correspondence on branch %s...", node,
+                 extra={"progress": True})
     return {
+        **patterns.publish(writers["shared"], status == "shared_macrosynteny"),
         "status": status, "macro_status": macro_status, "ancestor_nodes": ",".join(ancestors) or "NA",
         "distinct_reference_chromosomes": most_distinct if ancestors and macro_status == "shared_macrosynteny" else "NA",
         "independent_reference": distinct_reference if ancestors and macro_status == "shared_macrosynteny" else "NA",

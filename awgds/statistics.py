@@ -1,4 +1,4 @@
-"""Compute family bootstrap intervals and the handoff's Abnormal Duplication Index."""
+"""Compute family bootstrap intervals and the Abnormal Duplication Index."""
 
 from dataclasses import dataclass
 
@@ -29,10 +29,6 @@ def safe_ratio(value, background):
     return value/background if background > 0 else None
 
 
-def shared_floor(ratios):
-    return min(ratios) if ratios and all(x is not None for x in ratios) else None
-
-
 @dataclass
 class Assessment:
     rank: int
@@ -44,63 +40,38 @@ class Assessment:
     recommended: bool | None
 
 
-def assess(matrix, tree, clocks, bootstrap, seed, folder):
-    if not clocks or len({c.unit for c in clocks}) != 1:
-        raise InputError("At least one clock and one common density unit are required.")
-    rng = np.random.default_rng(seed)
-    counts = bootstrap_counts(matrix, bootstrap, rng)
-    n_families, n_branches = matrix.shape
+def assess(matrix, tree, branch_lengths, bootstrap, seed, folder):
     names = tree.scored
-    b_index = {b:i for i,b in enumerate(names)}
+    n_families, n_branches = matrix.shape
+    lengths = branch_lengths.values
+    if len(lengths) != n_branches or not np.isfinite(lengths).all() or (lengths <= 0).any():
+        raise InputError("Invalid species-tree branch lengths.")
+    counts = bootstrap_counts(matrix, bootstrap, np.random.default_rng(seed))
+    densities = (1000 / n_families) * counts / lengths
+    lower, median, upper = q_linear(densities, [.025, .5, .975], axis=0)
+    unit = f"families_per_1000_per_{branch_lengths.unit}"
+    b_index = {b: i for i, b in enumerate(names)}
     direct, two = tree.neighbor_sets()
-    densities = {}
-    for c in clocks:
-        if c.durations.ndim != 2 or c.durations.shape[1] != n_branches or \
-                not np.isfinite(c.durations).all() or (c.durations <= 0).any():
-            raise InputError(f"{c.name}: invalid branch-duration array.")
-        if c.full_posterior:
-            drawn = c.durations[rng.integers(len(c.durations), size=bootstrap)]
-        else:
-            drawn = c.durations
-        density = (1000/n_families) * counts/drawn
-        intervals = q_linear(density, [.025,.5,.975], axis=0)
-        durations = q_linear(c.durations,[.025,.5,.975],axis=0)
-        densities[c.name] = (intervals, durations)
-        LOG.info("%s: calculated branch density intervals from %s.",
-                 c.name, "family and joint time draws" if c.full_posterior else "family draws")
-
     components = {}
-    clock_columns = ("node","clock","density_unit","uncertainty","branch_length_median",
-                     "branch_length_low95","branch_length_high95","density_median",
-                     "density_low95","density_high95","global_background","neighbor_background",
-                     "global_ratio","neighbor_ratio","direct_neighbors","two_step_neighbors_used")
-    unit = f"families_per_1000_per_{clocks[0].unit}"
-    with open_text(folder / ADI_TABLES["density"], "w") as f:
-        per_clock = tsv_writer(f, clock_columns)
-        for b in names:
-            i = b_index[b]
-            comp_global, comp_local = [], []
-            for c in clocks:
-                density, time = densities[c.name]
-                lo, mid, up = map(float, density[:,i])
-                others = np.delete(density[2], i)
-                g = float(q_linear(others,.75))
-                b_direct = sorted(direct[b], key=b_index.get)
-                b_two = sorted(two[b], key=b_index.get) if len(b_direct) == 1 else []
-                loc = (float(np.median([density[2,b_index[x]] for x in b_direct])) if b_direct else 0.)
-                if b_two:
-                    loc = max(loc,float(np.median([density[2,b_index[x]] for x in b_two])))
-                rg, rl = safe_ratio(lo,g), safe_ratio(lo,loc)
-                comp_global.append(rg)
-                comp_local.append(rl)
-                floor, median, ceiling = map(float, time[:,i])
-                per_clock.writerow((b,c.name,unit,
-                                    "families_and_time_posterior" if c.full_posterior else "families_only",
-                                    fmt(median),fmt(floor),fmt(ceiling),fmt(mid),fmt(lo),fmt(up),
-                                    fmt(g),fmt(loc),fmt(rg),fmt(rl),",".join(b_direct),",".join(b_two)))
-            gg, ll = shared_floor(comp_global),shared_floor(comp_local)
-            vals = [r for r in (gg,ll) if r is not None]
-            components[b] = max(vals) if vals else None, gg, ll
+    with open_text(folder / ADI_TABLES["density"], "w") as stream:
+        table = tsv_writer(stream, ("node", "source", "density_unit", "branch_length",
+                                    "density_median", "density_low95", "density_high95",
+                                    "global_background", "neighbor_background", "global_ratio",
+                                    "neighbor_ratio", "direct_neighbors", "two_step_neighbors_used"))
+        for i, b in enumerate(names):
+            global_bg = float(q_linear(np.delete(upper, i), .75))
+            neighbors = sorted(direct[b], key=b_index.get)
+            second = sorted(two[b], key=b_index.get) if len(neighbors) == 1 else []
+            local_bg = float(np.median([upper[b_index[x]] for x in neighbors])) if neighbors else 0.
+            if second:
+                local_bg = max(local_bg, float(np.median([upper[b_index[x]] for x in second])))
+            global_ratio = safe_ratio(float(lower[i]), global_bg)
+            local_ratio = safe_ratio(float(lower[i]), local_bg)
+            valid = [ratio for ratio in (global_ratio, local_ratio) if ratio is not None]
+            components[b] = max(valid, default=None), global_ratio, local_ratio
+            table.writerow((b, branch_lengths.name, unit, fmt(lengths[i]), fmt(median[i]),
+                            fmt(lower[i]), fmt(upper[i]), fmt(global_bg), fmt(local_bg),
+                            fmt(global_ratio), fmt(local_ratio), ",".join(neighbors), ",".join(second)))
 
     finite = [vals[0] for vals in components.values() if vals[0] is not None]
     if finite:
@@ -122,19 +93,24 @@ def assess(matrix, tree, clocks, bootstrap, seed, folder):
         percent = percent_value(adi,low,high)
         rows.append(Assessment(rank,b,adi,percent,g,l,
                                adi > fence if adi is not None and fence is not None else None))
-    columns = ("rank", "node", "parent", "density_unit", *(f"clock_density_{c.name}" for c in clocks),
-               "adi_raw", "adi_percent", "recommended", "global_ratio", "neighbor_ratio")
+    columns = ("rank", "node", "parent", "density_unit", "branch_length", "density_median",
+               "density_low95", "density_high95", "adi_cutoff",
+               "adi_raw", "adi_percent", "recommended", "global_ratio", "neighbor_ratio", "left_species", "right_species")
     scores = []
     for r in rows:
         flag = {True: "yes", False: "no", None: "NA"}[r.recommended]
-        medians = [fmt(densities[c.name][0][1,b_index[r.name]]) for c in clocks]
-        scores.append(dict(zip(columns, (r.rank if r.adi is not None else "NA", r.name, tree.parent[r.name], unit,
-            *medians, fmt(r.adi), fmt(r.percent), flag, fmt(r.global_ratio), fmt(r.local_ratio)))))
+        i = b_index[r.name]
+        branch = tree.branches[r.name]
+        values = (r.rank if r.adi is not None else "NA", r.name, tree.parent[r.name], unit,
+                  fmt(lengths[i]), fmt(median[i]), fmt(lower[i]), fmt(upper[i]), fmt(fence),
+                  fmt(r.adi), fmt(r.percent), flag, fmt(r.global_ratio), fmt(r.local_ratio),
+                  ",".join(branch.left), ",".join(branch.right))
+        scores.append(dict(zip(columns, values, strict=True)))
 
     threshold_pct = percent_value(fence,low,high)
     brief = {
         "branches": n_branches, "branches_with_finite_adi": len(finite), "family_count": n_families,
-        "clock_names": [c.name for c in clocks], "bootstrap_replicates": bootstrap, "seed": seed,
+        "branch_length_source": branch_lengths.source, "bootstrap_replicates": bootstrap, "seed": seed,
         "adi_min": low, "adi_max": high, "q1": q1, "q3": q3,
         "iqr": q3-q1 if q1 is not None else None, "upper_fence": fence,
         "upper_fence_percent": threshold_pct,

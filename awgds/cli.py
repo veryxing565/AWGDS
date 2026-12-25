@@ -2,33 +2,29 @@
 
 import argparse
 from collections import Counter
-import gzip
 import json
 import logging
 import math
 import os
 from pathlib import Path
-import re
+import shlex
 import shutil
 import sys
 from tempfile import TemporaryDirectory
 import time
 
-from Bio.Data import CodonTable
 from threadpoolctl import threadpool_limits
 
 from . import __version__
 from .cli_help import CommandParser
-from .dating import (DEFAULT_MCMC_BURNIN, DEFAULT_MCMC_MAX_RETRIES, DEFAULT_MCMC_RHAT, DEFAULT_MCMC_SAMPLES,
-                     load_calibrations, record_diagnostics, run_dating, topology)
-from .io import (InputError, LOG, Runner, as_json, executable, genomes_and_annotations,
+from .io import (InputError, LOG, Runner, as_json, executable, annotations,
                  open_text, read_table, same_names, tsv_writer)
 from .orthology import GeneResolver, OrthoResults, load_gene_map
 from .pairs import collect_needed, extract_pairs, prepare_events
-from .phylogeny import SpeciesTree, UNIT_TO_MYR, fixed_time_clock, parse_tree_file, posterior_time_clock, tip_names
-from .proteins import extract
-from .report import ADI_TABLES, RunPaths, read_scores, write_summary
-from .similarity import read_chromosome_info, read_replicon_map, run_diamond, trusted_hits, write_hits
+from .phylogeny import SpeciesTree
+from .proteins import extract, inferred_chromosomes
+from .report import ADI_TABLES, RunPaths, publish_core, read_scores, write_summary
+from .similarity import read_chromosome_info, read_replicon_map, run_diamond, write_hits
 from .statistics import assess
 from .wgd import run_validation
 
@@ -74,16 +70,15 @@ def default_threads():
     return min(available, 8)
 
 
-def chromosome_arguments(p, standalone=False):
+def chromosome_arguments(p):
     group = p.add_argument_group("Chromosome input")
     options = group.add_mutually_exclusive_group()
     options.add_argument("--chromosome-info", type=Path, metavar="TXT",
                          help="chromosome whitelist: species (or genome basename), seqid, optional chromosome label")
     options.add_argument("--replicon-map", type=Path, metavar="TSV",
-                         help="compatible species/seqid/replicon table; unlisted species use FASTA seqids")
-    if standalone:
-        options.add_argument("--assume-chromosomes", action="store_true",
-                             help="use every FASTA seqid as a chromosome instead of reusing the original whitelist/map")
+                         help="compatible species/seqid/replicon table; unlisted species use GFF seqids")
+    options.add_argument("--assume-chromosomes", action="store_true",
+                         help="use every GFF seqid as a chromosome (chromosome-only assemblies)")
 
 
 def wgd_arguments(p):
@@ -122,63 +117,39 @@ def wgd_arguments(p):
 
 def parser():
     p = CommandParser(
-        prog="awgds", usage="%(prog)s GENOMES GFFS -o DIR [options]",
+        prog="awgds", usage="%(prog)s GFFS RESULTS -o DIR [options]",
         description="Ancient Whole-Genome Duplication Search. Screen internal branches with ADI "
                     "and test shared chromosome correspondences.",
-        examples=(
-            "awgds genomes/ annotations/ -o results/ --chromosome-info chromosomes.txt",
-            "awgds genomes/ annotations/ -o dated_run/ --orthofinder-results Results_Example/ \\",
-            "      --chromosome-info chromosomes.txt --divergence-times divergence_times.txt",
-            "awgds validate dated_run/ -o revalidated/",
-            "awgds plot dated_run/",
-        ),
-        epilog="""Input naming
-  Genome: Species_A.softmasked.fna    GFF3: Species_A.longest.gff3.gz
-  First dot ends the case-sensitive species key: Species_A. Keys use letters,
-  digits, underscores and hyphens, and start with a letter or digit. One genome
-  and one GFF3 per key. Subdirectories are searched. FASTA accepts .fna, .fa,
-  .fasta, .fas and optional .gz. GFF3 accepts .gff, .gff3 and optional .gz.
-  GFF3 column 1 must match the first token of the corresponding FASTA record.
-  Reused OrthoFinder tip names must match the complete set of species keys.
-  Time-tree tips must match these keys. Extra time-tree tips are pruned by clade.
-  Use assemblies and annotations from the same releases as the OrthoFinder proteins.
+        epilog="""One .gff or .gff3 (optionally .gz) per species. The filename before the first
+dot must match its OrthoFinder tip. Keep WorkingDirectory for DIAMOND.
+The OrthoFinder tree must have positive, nonuniform internal branch lengths.
+Chromosomes are inferred from explicit GFF metadata or standard chr names.
+Supply --chromosome-info for ambiguous identifiers.
+Use annotations from the same releases as the OrthoFinder proteins.
 
 Results
   summary.tsv ranks branches by ADI and reports their chromosome test status.
-  adi/ records retained duplication density and the underlying orthogroups.
-  chromosome_tests/ records ingroup–outgroup tests and shared correspondences.
-  work/branches/pairs/ stores reusable A/B gene pairs. logs/run.log tracks the run.
-  Run awgds validate -h or awgds plot -h for subcommand options.
+  Final chromosome tables report outgroup coverage, significant links and shared evidence.
+  --keep-work retains intermediate files and logs for debugging or awgds validate.
 """)
     required = p.add_argument_group("Required inputs and output")
-    required.add_argument("genomes", type=Path, metavar="GENOMES", help="genome FASTA directory")
     required.add_argument("annotations", type=Path, metavar="GFFS", help="matching CDS GFF3 directory")
+    required.add_argument("results_dir", nargs="?", type=Path, metavar="RESULTS",
+                          help="complete OrthoFinder Results_* directory (or use --orthofinder-results)")
+    required.add_argument("--orthofinder-results", type=Path, metavar="DIR", help="alternative to positional RESULTS")
     required.add_argument("-o", "--outdir", type=Path, required=True, metavar="DIR",
                           help="new or empty directory for summary.tsv and the supporting results")
     general = p.general_options()
     general.add_argument("-t", "--threads", type=integer(1), default=default_threads(),
                          help="maximum threads for a parallel stage (default: up to 8)")
-    chromosome_arguments(p)
-
-    inputs = p.add_argument_group("OrthoFinder and protein extraction")
-    inputs.add_argument("--orthofinder-results", type=Path, metavar="DIR", help="reuse a complete Results_* folder")
-    inputs.add_argument("--species-tree", type=Path, metavar="TREE",
-                        help="supply a rooted species topology when running a fresh OrthoFinder analysis")
-    inputs.add_argument("--orthofinder-arg", action="append", default=[], metavar="TOKEN",
-                        help="extra OrthoFinder token, repeat as --orthofinder-arg=-FLAG --orthofinder-arg=VALUE")
-    inputs.add_argument("--orthofinder", default="orthofinder", metavar="EXE", help="OrthoFinder executable")
+    general.add_argument("--keep-work", action="store_true", help="retain detailed tables, logs and reusable pairs")
+    required.add_argument("-c", "--chromosome-info", type=Path, metavar="TSV",
+                          help="chromosome list: species, seqid, optional label (auto-detected if omitted)")
+    p.set_defaults(replicon_map=None, gene_id_map=None, assume_chromosomes=False)
+    inputs = p.add_argument_group("Protein similarity")
     inputs.add_argument("--diamond", default="diamond", metavar="EXE", help="DIAMOND executable")
-    inputs.add_argument("--protein-id", choices=("transcript", "protein", "gene"), default="transcript",
-                        help="FASTA ID for fresh OrthoFinder proteins (default: transcript)")
-    inputs.add_argument("--prefix-protein-ids", action="store_true",
-                        help="prefix each fresh protein ID with the species key to disambiguate shared IDs")
-    inputs.add_argument("--genetic-code", type=int, choices=sorted(CodonTable.unambiguous_dna_by_id),
-                        default=1, metavar="NCBI_TABLE", help="default translation table (default: 1)")
-    inputs.add_argument("--retranslate", action="store_true",
-                        help="use genome/GFF translations instead of archived OrthoFinder proteins on reuse")
     inputs.add_argument("--min-protein-aa", type=integer(1), default=20, metavar="AA",
-                        help="minimum usable translation length (default: 20)")
-    inputs.add_argument("--gene-id-map", type=Path, metavar="TSV", help="alias table: species, orthofinder_id, gff_id")
+                        help="minimum archived protein length (default: 20)")
     inputs.add_argument("--allow-unmapped-genes", action="store_true",
                         help="permit missing GFF gene IDs; pairs still must pass all enabled filters")
 
@@ -186,7 +157,7 @@ Results
     flt.add_argument("--same-og", action=argparse.BooleanOptionalAction, default=True,
                      help="require agreement with the event's OrthoFinder orthogroup (default: on)")
     flt.add_argument("--cross-replicon", action=argparse.BooleanOptionalAction, default=True,
-                     help="require two different chromosomes or scaffolds (default: on)")
+                     help="require two different assigned chromosomes (default: on)")
     flt.add_argument("--require-diamond", action=argparse.BooleanOptionalAction, default=True,
                      help="require protein similarity under the DIAMOND settings (default: on)")
     flt.add_argument("--cross-daughters", action=argparse.BooleanOptionalAction, default=True,
@@ -195,7 +166,6 @@ Results
                      help="minimum OrthoFinder duplication support, 0 to 1 (default: 0)")
     flt.add_argument("--family-occupancy", type=real(0, 1, strict=True), default=1., metavar="FRAC",
                      help="fraction of sampled species required in an ADI orthogroup (default: 1)")
-    flt.add_argument("--diamond-hits", type=Path, metavar="TSV", help="reuse diamond_hits.tsv.gz from a compatible search")
     flt.add_argument("--evalue", type=real(0, strict=True), default=1e-5, metavar="E",
                      help="maximum DIAMOND E-value (default: 1e-5)")
     flt.add_argument("--min-identity", type=real(0, 100), default=0., metavar="PCT",
@@ -205,42 +175,6 @@ Results
     flt.add_argument("--max-targets", type=integer(0), default=0, metavar="N",
                      help="DIAMOND target cap per query (default: 0, all passing)")
     flt.add_argument("--rbh", action="store_true", help="keep only reciprocal best eligible protein pairs within species")
-    flt.add_argument("--keep-search", action="store_true", help="retain native DIAMOND inputs, hits, databases and ID maps")
-
-    dating = p.add_argument_group("Branch lengths and dating")
-    dating.set_defaults(time_tree=[], time_unit=[], mcmc_posterior=[])
-    dating.add_argument("--time-tree", action="append", metavar="[NAME=]TREE",
-                        help="dated Newick, FigTree/NEXUS or MCMCtree report; repeat for multiple trees")
-    dating.add_argument("--mcmc-posterior", action="append", nargs=3, metavar=("NAME", "REPORT", "TRACE[,TRACE]"),
-                        help="MCMCtree report and one or more raw mcmc.txt traces; repeat for multiple clocks")
-    dating.add_argument("--time-unit", action="append", choices=tuple(UNIT_TO_MYR),
-                        help="input units: one shared value or one per time tree, then per posterior bundle")
-    dating.add_argument("--divergence-times", type=Path, metavar="TXT",
-                        help="date MRCA pairs with MCMCtree; TSV columns: species_a, species_b, min_mya/max_mya or age_mya")
-    dating.add_argument("--point-age-width", type=real(0, strict=True), default=0.2, metavar="FRAC",
-                        help="fraction below and above age_mya for a soft range (default: 0.2; less than 1)")
-    dating.add_argument("--root-max-mya", type=real(0, strict=True), metavar="MYR",
-                        help="root age upper bound if the calibration table supplies no root range")
-    dating.add_argument("--dating-alignment", type=Path, metavar="FILE",
-                        help="aligned protein FASTA or relaxed PHYLIP instead of MAFFT single-copy genes")
-    dating.add_argument("--dating-max-ogs", type=integer(0), default=0, metavar="N",
-                        help="sample at most N complete single-copy groups for dating (default: 0, all)")
-    dating.add_argument("--dating-model", default="LG+F+G4", metavar="MODEL", help="IQ-TREE protein model (default: LG+F+G4)")
-    dating.add_argument("--dating-clock", choices=("both", "independent", "autocorrelated"), default="both",
-                        help="MCMCtree rate model when calibrating (default: both, with two chains per model)")
-    dating.add_argument("--mcmc-burnin", type=integer(0), default=DEFAULT_MCMC_BURNIN, metavar="N",
-                        help="initial burn-in iterations per chain (default: %(default)s)")
-    dating.add_argument("--mcmc-samples", type=integer(4), default=DEFAULT_MCMC_SAMPLES, metavar="N",
-                        help="initial posterior draws per chain (default: %(default)s)")
-    dating.add_argument("--mcmc-sample-every", type=integer(1), default=20, metavar="N", help="MCMC sampling interval (default: 20)")
-    dating.add_argument("--mcmc-max-rhat", type=real(1), default=DEFAULT_MCMC_RHAT, metavar="R",
-                        help="maximum split R-hat for internally dated node ages and branch durations (default: %(default)s)")
-    dating.add_argument("--mcmc-max-retries", type=integer(0), default=DEFAULT_MCMC_MAX_RETRIES, metavar="N",
-                        help="maximum sampling retries per clock, doubling burn-in and draws (default: %(default)s)")
-    dating.add_argument("--iqtree", default="iqtree3", metavar="EXE", help="IQ-TREE 3 executable with --dating mcmctree")
-    dating.add_argument("--mafft", default="mafft", metavar="EXE", help="MAFFT executable for single-copy protein alignments")
-    dating.add_argument("--mcmctree", default="mcmctree", metavar="EXE", help="PAML MCMCtree executable")
-
     stats = p.add_argument_group("Abnormal Duplication Index (ADI)")
     stats.add_argument("--bootstrap", type=integer(20), default=12000, metavar="N", help="family bootstrap replicates (default: 12000)")
     stats.add_argument("--seed", type=integer(0), default=410611, metavar="N", help="random seed (default: 410611)")
@@ -260,14 +194,14 @@ def validation_parser():
     required.add_argument("-o", "--outdir", type=Path, required=True, metavar="DIR",
                           help="new or empty directory for summary.tsv and chromosome_tests/")
     general = p.general_options()
+    general.add_argument("--keep-work", action="store_true", help="retain intermediate files and logs")
     general.add_argument("--seed", type=integer(0), default=None, metavar="N", help="random seed (default: original run's seed)")
     general.add_argument("-t", "--threads", type=integer(1), default=default_threads(), help="parallel comparisons (default: up to 8)")
     inputs = p.add_argument_group("Replacement inputs")
-    inputs.add_argument("--genomes", type=Path, metavar="DIR", help="override the saved genome paths")
     inputs.add_argument("--annotations", type=Path, metavar="DIR", help="override the saved GFF paths")
     inputs.add_argument("--orthofinder-results", type=Path, metavar="DIR", help="override the saved OrthoFinder location")
     inputs.add_argument("--gene-id-map", type=Path, metavar="TSV", help="override the saved GFF ID map")
-    chromosome_arguments(p, standalone=True)
+    chromosome_arguments(p)
     wgd_arguments(p)
     return p
 
@@ -277,39 +211,6 @@ def checked_file(value):
     if not path.is_file():
         raise InputError(f"Input file does not exist: {path}")
     return path
-
-
-def external_clocks(opts):
-    configs = []
-    for value in opts.time_tree:
-        label, sep, filename = value.partition("=")
-        if not sep or not re.fullmatch(r"[A-Za-z0-9_-]+", label):
-            label, filename = None, value
-        source = checked_file(filename)
-        if label is None:
-            base = source.name.removesuffix(".gz").rsplit(".", 1)[0]
-            if base in {"FigTree", "mcmctree"}:
-                base = source.parent.name
-            label = re.sub(r"[^A-Za-z0-9_-]", "_", base)
-        configs.append((label, source, []))
-    for label, report, traces in opts.mcmc_posterior:
-        paths = [checked_file(x) for x in traces.split(",")]
-        if len(paths) != len(set(paths)):
-            raise InputError(f"{label}: the same MCMCtree trace was given more than once.")
-        configs.append((label, checked_file(report), paths))
-    labels = [label for label, _, _ in configs]
-    if any(not re.fullmatch(r"[A-Za-z0-9_-]+", label) for label in labels) or len(set(labels)) != len(labels):
-        raise InputError("Clock labels must be unique and use letters, digits, underscores or hyphens. "
-                         "Use NAME=PATH with --time-tree to set a label.")
-    has_external = bool(configs)
-    if opts.divergence_times and has_external:
-        raise InputError("Choose either --divergence-times or supplied time trees/posteriors for this run.")
-    count = len(opts.time_unit)
-    if has_external and count not in {1, len(configs)}:
-        raise InputError("Supply one shared --time-unit or one --time-unit per external tree/posterior.")
-    if not has_external and count:
-        raise InputError("--time-unit applies to supplied time trees/posteriors. Divergence times are in Myr.")
-    return [(*value, opts.time_unit[0 if count == 1 else i]) for i, value in enumerate(configs)]
 
 
 def check_wgd_settings(opts):
@@ -330,33 +231,21 @@ def check_output(path, inputs):
 
 
 def arguments(opts):
-    for name in ("genomes", "annotations", "outdir", "orthofinder_results"):
+    if bool(opts.results_dir) == bool(opts.orthofinder_results):
+        raise InputError("Provide one OrthoFinder results directory, positionally or via --orthofinder-results.")
+    opts.orthofinder_results = opts.orthofinder_results or opts.results_dir
+    del opts.results_dir
+    for name in ("annotations", "outdir", "orthofinder_results"):
         value = getattr(opts, name)
         if value is not None:
             setattr(opts, name, value.expanduser().resolve())
-    for name in ("species_tree", "gene_id_map", "replicon_map", "chromosome_info", "diamond_hits",
-                 "divergence_times", "dating_alignment"):
-        value = getattr(opts, name)
-        if value is not None:
-            setattr(opts, name, checked_file(value))
-    if opts.species_tree and opts.orthofinder_results:
-        raise InputError("--species-tree is for fresh OrthoFinder runs. The reused run already has a species tree.")
-    if opts.orthofinder_arg and opts.orthofinder_results:
-        raise InputError("--orthofinder-arg applies to fresh OrthoFinder runs.")
-    if opts.prefix_protein_ids and opts.orthofinder_results:
-        raise InputError("--prefix-protein-ids applies to fresh OrthoFinder runs.")
-    if set(opts.orthofinder_arg) & {"-f", "-o", "-s", "-t", "-a", "-S", "-b", "-d", "--assign", "--core"}:
-        raise InputError("Genome, result, topology, thread and search arguments are already set by AWGDS.")
-    if (opts.dating_alignment or opts.root_max_mya) and not opts.divergence_times:
-        raise InputError("--dating-alignment and --root-max-mya require --divergence-times.")
-    if opts.point_age_width >= 1:
-        raise InputError("--point-age-width must be less than 1.")
-    if (opts.rbh or opts.diamond_hits) and not opts.require_diamond:
-        raise InputError("--rbh and --diamond-hits require the DIAMOND filter to be enabled.")
-    check_output(opts.outdir, (opts.genomes, opts.annotations, opts.orthofinder_results))
+    if opts.chromosome_info:
+        opts.chromosome_info = checked_file(opts.chromosome_info)
+    if opts.rbh and not opts.require_diamond:
+        raise InputError("--rbh requires the DIAMOND filter.")
+    check_output(opts.outdir, (opts.annotations, opts.orthofinder_results))
     if opts.wgd_validation:
         check_wgd_settings(opts)
-    return external_clocks(opts)
 
 
 def resolve_chromosomes(opts, genomes):
@@ -366,44 +255,16 @@ def resolve_chromosomes(opts, genomes):
         return mapping, {"mode": "whitelist", "file": opts.chromosome_info}
     if opts.replicon_map:
         return read_replicon_map(opts.replicon_map, genomes), {"mode": "replicon_map", "file": opts.replicon_map}
-    if getattr(opts, "wgd_validation", True):
-        LOG.info("Chromosome validation assumes every supplied FASTA seqid is a chromosome.")
-    return {}, {"mode": "all_input_sequences_assumed_chromosomes"}
-
-
-def read_clocks(tree, configs, paths, manifest):
-    clocks = []
-    for name, source, traces, unit in configs:
-        LOG.info("Loading clock %s from %s (input unit: %s)", name, source, unit)
-        archive = paths.trees / "imported" / f"clock_{name}"
-        archive.mkdir(parents=True, exist_ok=True)
-        saved_tree = archive / f"tree_{source.name}"
-        shutil.copy2(source, saved_tree)
-        saved_traces = []
-        if traces:
-            clock, draws, nodes = posterior_time_clock(tree, source, traces, unit, name)
-            for i, trace in enumerate(traces, 1):
-                saved = archive / f"trace_{i:02d}.txt.gz"
-                if trace.suffix.lower() == ".gz":
-                    shutil.copy2(trace, saved)
-                else:
-                    with trace.open("rb") as src, gzip.open(saved, "wb", compresslevel=5) as dst:
-                        shutil.copyfileobj(src, dst)
-                saved_traces.append(saved.relative_to(paths.root).as_posix())
-            record_diagnostics(archive / "diagnostics.tsv", tree, clock, draws, nodes)
-        else:
-            clock = fixed_time_clock(tree, source, unit, name)
-        manifest.setdefault("preserved_clock_inputs", {})[name] = {
-            "tree_or_report": saved_tree.relative_to(paths.root).as_posix(), "input_unit": unit,
-            "traces": saved_traces,
-        }
-        clocks.append(clock)
-    return clocks
+    if opts.assume_chromosomes:
+        return {}, {"mode": "all_gff_sequences"}
+    mapping = inferred_chromosomes(genomes)
+    LOG.info("Inferred chromosome labels from GFF3 for %d species.", len(mapping))
+    return mapping, {"mode": "gff"}
 
 
 def write_input_files(path, inputs):
     with open_text(path, "w") as f:
-        tsv_writer(f, ("species", "genome", "annotation")).writerows((s, *files) for s, files in inputs.items())
+        tsv_writer(f, ("species", "annotation")).writerows(inputs.items())
 
 
 def preserve_mapping_files(opts, paths, manifest):
@@ -445,12 +306,14 @@ def write_metadata(paths, tree, metrics, stages, families):
 
 def step(paths, manifest, phase, index, total, message):
     manifest["phase"] = phase
-    as_json(paths.manifest, manifest)
+    if manifest["configuration"]["keep_work"]:
+        as_json(paths.manifest, manifest)
     LOG.info("[%d/%d] %s", index, total, message)
 
 
 def run_wgd(pair_dir, paths, nodes, tree, groups, genomes, aliases, mapping, opts, source, manifest):
     if nodes:
+        print("Testing for shared macrosynteny...", file=sys.stderr)
         results = run_validation(pair_dir, paths, nodes, tree, groups, genomes, aliases, mapping, opts)
     else:
         LOG.info("No branches met the ADI recommendation threshold")
@@ -460,84 +323,46 @@ def run_wgd(pair_dir, paths, nodes, tree, groups, genomes, aliases, mapping, opt
     return results
 
 
-def workflow(opts, configs, paths, runner, manifest):
+def workflow(opts, paths, runner, manifest):
     step(paths, manifest, "inputs", 1, 6, "Check input files and analysis settings")
-    inputs = genomes_and_annotations(opts.genomes, opts.annotations)
-    LOG.info("Matched %d genome/GFF pairs", len(inputs))
+    inputs = annotations(opts.annotations)
     paths.inputs.mkdir(parents=True)
-    paths.trees.mkdir(parents=True)
-    write_input_files(paths.input_files, inputs)
-    preserve_mapping_files(opts, paths, manifest)
-    results, bounds, clocks = None, None, None
-    ortho, diamond = None, None
-    if opts.orthofinder_results:
-        results = OrthoResults(opts.orthofinder_results, inputs)
-        LOG.info("Reusing OrthoFinder results from %s", results.root)
-        if opts.divergence_times:
-            bounds = load_calibrations(results.tree, opts.divergence_times, opts.point_age_width, opts.root_max_mya)
-        else:
-            clocks = read_clocks(results.tree, configs, paths, manifest) or [results.tree.substitution_clock()]
-    else:
-        ortho = executable(opts.orthofinder)
-        diamond = executable(opts.diamond)
-        if opts.species_tree:
-            supplied = parse_tree_file(opts.species_tree)
-            same_names(inputs, tip_names(supplied), "genome/GFF keys", opts.species_tree.name)
-            if any(len(c.clades) != 2 for c in supplied.get_nonterminals()):
-                raise InputError(f"{opts.species_tree}: supply a rooted, bifurcating species tree.")
-            (paths.trees / "orthofinder_input_tree.nwk").write_text(topology(supplied.root, lengths=True) + ";\n",
-                                                               encoding="utf-8")
-    if opts.require_diamond and not opts.diamond_hits:
-        diamond = diamond or executable(opts.diamond)
-    if opts.divergence_times:
-        executable(opts.iqtree)
-        executable(opts.mcmctree)
-        if not opts.dating_alignment:
-            executable(opts.mafft)
-    needs_sequence = (results is None or opts.require_diamond and not opts.diamond_hits or
-                      opts.divergence_times and not opts.dating_alignment)
-    use_archives = (needs_sequence and results is not None and results.protein_files and not opts.retranslate)
-    needs_translation = needs_sequence and not use_archives
-    step(paths, manifest, "orthology", 2, 6, "Prepare annotations and orthogroups")
-    proteins = paths.inputs / "proteins"
-    genomes = extract(inputs, proteins, opts.genetic_code, opts.min_protein_aa, opts.protein_id,
-                      sequences=bool(needs_translation), write_proteins=results is None,
-                      prefix_ids=opts.prefix_protein_ids)
-    if results is None:
-        target = paths.orthofinder
-        command = [ortho, "-f", proteins, "-o", target, "-S", "diamond", "-t", opts.threads,
-                   "-a", opts.threads]
-        if opts.species_tree:
-            command.extend(["-s", paths.trees / "orthofinder_input_tree.nwk"])
-        command.extend(opts.orthofinder_arg)
-        try:
-            runner.run("orthofinder", command, paths.work, extra_path=[Path(diamond).parent])
-        except InputError as exc:
-            log_path = runner.log_dir / "orthofinder.log"
-            if not opts.species_tree and log_path.is_file():
-                with open_text(log_path) as f:
-                    if any("No orthogroup is single-copy in enough species" in line for line in f):
-                        raise InputError(f"OrthoFinder could not infer a species tree from its single-copy genes. "
-                                         f"Supply --species-tree or an alternative OrthoFinder tree method. "
-                                         f"See {log_path}.") from exc
-            raise
-        results = OrthoResults(target, inputs)
-        if opts.divergence_times:
-            bounds = load_calibrations(results.tree, opts.divergence_times, opts.point_age_width, opts.root_max_mya)
-        else:
-            clocks = read_clocks(results.tree, configs, paths, manifest) or [results.tree.substitution_clock()]
-
+    if opts.keep_work:
+        paths.trees.mkdir(parents=True)
+        write_input_files(paths.input_files, inputs)
+        preserve_mapping_files(opts, paths, manifest)
+    results = OrthoResults(opts.orthofinder_results, inputs)
     tree = results.tree
-    archives = results.read_working_proteins(opts.min_protein_aa) if use_archives else None
-    manifest["protein_source"] = ("orthofinder_working_directory" if use_archives else "genome_cds_translation"
-                                  if needs_translation else "none_required")
-    manifest["orthofinder_directory"] = results.root
-    if results.root.is_relative_to(paths.root):
-        manifest["orthofinder_relative_path"] = results.root.relative_to(paths.root).as_posix()
-    manifest["species"] = sorted(tree.species)
-    shutil.copy2(tree.path, paths.species_tree)
-    aliases = load_gene_map(opts.gene_id_map, genomes)
+    branch_lengths = results.branch_lengths
+    LOG.info("Using OrthoFinder branch lengths from %s", branch_lengths.source)
+    use_archives = opts.require_diamond
+    if use_archives:
+        if not results.protein_files:
+            raise InputError("Missing OrthoFinder WorkingDirectory protein FASTAs or ID tables. "
+                             "Restore Species*.fa, SpeciesIDs.txt and SequenceIDs.txt in the results folder "
+                             "or explicitly disable similarity filtering with --no-require-diamond.")
+        executable(opts.diamond)
+    step(paths, manifest, "orthology", 2, 6, "Index GFF3 coordinates and OrthoFinder proteins")
+    genomes = extract(inputs, paths.inputs)
     replicons, chromosome_source = resolve_chromosomes(opts, genomes)
+    if opts.keep_work and chromosome_source["mode"] == "gff":
+        inferred = paths.inputs / "inferred_chromosomes.tsv"
+        with open_text(inferred, "w") as stream:
+            writer = tsv_writer(stream, ("species", "seqid", "chromosome"))
+            for species, labels in replicons.items():
+                writer.writerows((species, seqid, label) for seqid, label in sorted(labels.items()))
+        manifest.setdefault("preserved_inputs", {})["chromosome_info"] = inferred.relative_to(paths.root).as_posix()
+    archives = results.read_working_proteins(opts.min_protein_aa) if use_archives else None
+    manifest["protein_source"] = "orthofinder_working_directory" if use_archives else "none_required"
+    manifest["orthofinder_directory"] = results.root
+    manifest["species"] = sorted(tree.species)
+    if opts.keep_work:
+        if branch_lengths.source == str(tree.path):
+            shutil.copy2(tree.path, paths.species_tree)
+        else:
+            tree.save(paths.species_tree)
+    aliases = load_gene_map(opts.gene_id_map, genomes)
+    print("Screening duplicate gene pairs...", file=sys.stderr)
     step(paths, manifest, "branch_pairs", 3, 6, "Map duplication events and export branch gene pairs")
     resolver = GeneResolver(results, genomes, aliases, opts.allow_unmapped_genes)
     families, events, stages, ignored = prepare_events(results, resolver, opts)
@@ -545,38 +370,35 @@ def workflow(opts, configs, paths, runner, manifest):
     if opts.require_diamond:
         paths.similarity.mkdir(parents=True)
         needed, allowed = collect_needed(events, replicons, opts)
-        if opts.diamond_hits:
-            hits = trusted_hits(opts.diamond_hits, inputs, allowed, opts)
-        elif opts.keep_search:
-            hits = run_diamond(needed, allowed, paths.similarity / "raw", runner, opts, archives)
-        else:
-            with TemporaryDirectory(prefix=".diamond-search-", dir=paths.similarity) as scratch:
-                hits = run_diamond(needed, allowed, Path(scratch), runner, opts, archives)
-        write_hits(paths.similarity / "diamond_hits.tsv.gz", hits)
+        hits = run_diamond(needed, allowed, paths.similarity / "raw", runner, opts, archives)
+        if opts.keep_work:
+            write_hits(paths.similarity / "diamond_hits.tsv.gz", hits)
         if not any(hits.values()):
             LOG.warning("No DIAMOND pairs passed. Inspect the inputs and filters if you expected candidates.")
     paths.adi.mkdir(parents=True)
     matrix, metrics = extract_pairs(events, families, tree, hits, replicons, paths.pairs,
                                     paths.adi / ADI_TABLES["species_pairs"], opts, stages)
-    write_metadata(paths, tree, metrics, stages, families)
+    if opts.keep_work:
+        write_metadata(paths, tree, metrics, stages, families)
     if resolver.unmapped:
-        with open_text(paths.inputs / "unmapped_genes.tsv", "w") as f:
-            tsv_writer(f, ("species", "orthofinder_id")).writerows(sorted(resolver.unmapped))
+        if opts.keep_work:
+            with open_text(paths.inputs / "unmapped_genes.tsv", "w") as f:
+                tsv_writer(f, ("species", "orthofinder_id")).writerows(sorted(resolver.unmapped))
         LOG.warning("%d genes could not be mapped to CDS models", len(resolver.unmapped))
     step(paths, manifest, "adi", 4, 6, "Prepare branch lengths and calculate ADI")
-    if bounds is not None:
-        clocks = run_dating(results, genomes, aliases, runner, paths.trees / "mcmctree", opts, bounds, archives)
-    LOG.info("Computing ADI on %d internal branches using %d clock(s)", len(tree.scored), len(clocks))
+    print("Calculating ADI...", file=sys.stderr)
+    LOG.info("Computing ADI on %d internal branches", len(tree.scored))
     with threadpool_limits(limits=opts.threads, user_api="blas"):
-        threshold, columns, scores = assess(matrix, tree, clocks, opts.bootstrap, opts.seed, paths.adi)
+        threshold, columns, scores = assess(matrix, tree, branch_lengths, opts.bootstrap, opts.seed, paths.adi)
     manifest["terminal_duplication_records"] = ignored["terminal_events"]
-    manifest["clocks"] = [{"name": c.name, "length_unit": c.unit, "source": c.source,
-                           "joint_posterior_draws": len(c.durations) if c.full_posterior else 0} for c in clocks]
+    manifest["branch_lengths"] = {"name": branch_lengths.name, "length_unit": branch_lengths.unit,
+                                  "source": branch_lengths.source}
     manifest["adi"] = threshold
     manifest["chromosomes"] = chromosome_source
     validation = None
     if opts.wgd_validation:
-        write_summary(paths.summary, columns, scores)
+        if opts.keep_work:
+            write_summary(paths.summary, columns, scores)
         step(paths, manifest, "wgd_validation", 5, 6, "Validate recommended branches")
         validation = run_wgd(paths.pairs, paths, threshold["recommended"], tree, results.groups,
                              genomes, aliases, replicons, opts, chromosome_source, manifest)
@@ -588,6 +410,8 @@ def workflow(opts, configs, paths, runner, manifest):
 
 def validation_arguments(opts):
     opts.run = opts.run.expanduser().resolve()
+    if not (opts.run / "run.json").exists():
+        raise InputError("Revalidation needs a scan saved with --keep-work.")
     opts.outdir = opts.outdir.expanduser().resolve()
     check_wgd_settings(opts)
     try:
@@ -608,8 +432,9 @@ def validation_arguments(opts):
             return opts.run / relative
         return old_config.get(key)
 
-    if bool(opts.genomes) != bool(opts.annotations):
-        raise InputError("Use --genomes and --annotations together to override the saved inputs.")
+    if not (opts.chromosome_info or opts.replicon_map or opts.assume_chromosomes):
+        opts.assume_chromosomes = previous.get("chromosomes", {}).get("mode") in {
+            "all_gff_sequences", "all_input_sequences_assumed_chromosomes"}
     opts.seed = opts.seed if opts.seed is not None else old_config.get("seed", 410611)
     if not (opts.chromosome_info or opts.replicon_map or opts.assume_chromosomes):
         opts.chromosome_info = saved_input("chromosome_info")
@@ -626,25 +451,22 @@ def validation_arguments(opts):
     ortho = (opts.orthofinder_results or retained_ortho or previous.get("orthofinder_directory") or
              old_config.get("orthofinder_results"))
     opts.orthofinder_results = Path(ortho).expanduser().resolve() if ortho else None
-    for name in ("genomes", "annotations"):
-        path = getattr(opts, name)
-        if path:
-            setattr(opts, name, path.expanduser().resolve())
-    check_output(opts.outdir, (source_paths.pairs, opts.genomes, opts.annotations, opts.orthofinder_results))
+    if opts.annotations:
+        opts.annotations = opts.annotations.expanduser().resolve()
+    check_output(opts.outdir, (source_paths.pairs, opts.annotations, opts.orthofinder_results))
     return source_paths, previous
 
 
 def validate_existing(opts, source, previous, paths, manifest):
     step(paths, manifest, "inputs", 1, 3, "Load the saved branch scores and validation inputs")
-    config = previous.get("configuration", {})
     columns, scores = read_scores(source.summary)
     nodes = [x["node"] for x in scores if x["recommended"] == "yes"]
     input_files = {}
-    for item in read_table(source.input_files, ("species", "genome", "annotation")):
+    for item in read_table(source.input_files, ("species", "annotation")):
         s = item["species"]
         if s in input_files:
             raise InputError(f"{source.input_files}: duplicate species {s!r}.")
-        input_files[s] = (item["genome"], item["annotation"])
+        input_files[s] = item["annotation"]
     tree = SpeciesTree(source.species_tree, input_files)
     for node in nodes:
         if node not in tree.scored:
@@ -657,18 +479,15 @@ def validate_existing(opts, source, previous, paths, manifest):
     if nodes:
         if opts.orthofinder_results is None:
             raise InputError("Use --orthofinder-results to find the orthogroup memberships.")
-        if opts.genomes:
-            inputs = genomes_and_annotations(opts.genomes, opts.annotations)
-            same_names(input_files, inputs, "source run", "replacement genome/GFF directories")
+        if opts.annotations:
+            inputs = annotations(opts.annotations)
+            same_names(input_files, inputs, "source run", "replacement GFF directory")
         else:
-            try:
-                inputs = {s: tuple(checked_file(path) for path in paths) for s, paths in input_files.items()}
-            except InputError as exc:
-                raise InputError(f"{exc} Supply --genomes and --annotations if the inputs have moved.") from exc
+            inputs = {s: checked_file(path) for s, path in input_files.items()}
         results = OrthoResults(opts.orthofinder_results, inputs, read_working_ids=False)
         if results.tree.descendants != tree.descendants:
             raise InputError("The OrthoFinder species-tree labels or clades differ from the saved run.")
-        check_output_inputs = {p.parent for pair in inputs.values() for p in pair}
+        check_output_inputs = {p.parent for p in inputs.values()}
         for folder in check_output_inputs:
             if opts.outdir.is_relative_to(folder):
                 raise InputError(f"The output directory must be outside input directories: {folder}")
@@ -678,9 +497,7 @@ def validate_existing(opts, source, previous, paths, manifest):
         paths.inputs.mkdir(parents=True)
         write_input_files(paths.input_files, inputs)
         preserve_mapping_files(opts, paths, manifest)
-        genomes = extract(inputs, paths.inputs / "proteins", config.get("genetic_code", 1),
-                          config.get("min_protein_aa", 20), config.get("protein_id", "transcript"),
-                          sequences=False, write_proteins=False)
+        genomes = extract(inputs, paths.inputs)
         aliases = load_gene_map(opts.gene_id_map, genomes)
         mapping, chromosome_source = resolve_chromosomes(opts, genomes)
     step(paths, manifest, "wgd_validation", 2, 3, "Validate recommended branches")
@@ -688,6 +505,50 @@ def validate_existing(opts, source, previous, paths, manifest):
                          chromosome_source, manifest)
     step(paths, manifest, "reporting", 3, 3, "Write the unified branch summary")
     write_summary(paths.summary, columns, scores, validation)
+
+
+class ConsoleFormatter(logging.Formatter):
+    def format(self, record):
+        prefix = "" if record.levelno < logging.WARNING else f"{record.levelname}: "
+        return prefix + super().format(record)
+
+
+def show_results(opts, manifest, detailed_summary):
+    """Report only completed, published results. Keep diagnostics in run.log."""
+    import csv
+    summary = opts.outdir / "summary.tsv"
+    with detailed_summary.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    detected = [r for r in rows if r["wgd_result"] == "detected"]
+    print(f"Completed in {manifest['elapsed_seconds']:.1f} s.", file=sys.stderr)
+    for row in detected:
+        text = f"Candidate WGD on branch {row['node']}"
+        pattern = row.get("shared_multiplicity", "NA")
+        if pattern != "NA":
+            count = int(row["multiplicity_support"])
+            unit = "chromosome" if count == 1 else "chromosomes"
+            text += f"\n  {pattern} chromosome correspondence supported by {count} outgroup {unit}."
+        print(text, file=sys.stderr)
+    if not detected:
+        if "wgd" not in manifest:
+            message = "Chromosome testing disabled."
+        elif not any(r["recommended"] == "yes" for r in rows):
+            message = "No branches passed the ADI threshold."
+        elif all(r["wgd_result"] == "NA" for r in rows):
+            message = "Insufficient data to assess WGD candidates."
+        else:
+            message = "No candidate WGD detected on the tested branches."
+        print(message, file=sys.stderr)
+    print(f"Summary: {display_path(summary)}", file=sys.stderr)
+    of = opts.orthofinder_results
+    if of:
+        command = shlex.join(["awgds", "plot", display_path(of), display_path(opts.outdir)])
+        print(f"To plot the results, run:\n  {command}", file=sys.stderr)
+
+
+def display_path(path):
+    relative = os.path.relpath(path)
+    return relative if not relative.startswith(("../", "-")) else str(path)
 
 
 def main(argv=None):
@@ -698,45 +559,75 @@ def main(argv=None):
     validation_only = bool(argv and argv[0] == "validate")
     opts = validation_parser().parse_args(argv[1:]) if validation_only else parser().parse_args(argv)
     handlers = []
+    scratch = None
     manifest = None
     started = time.monotonic()
     try:
         configs = validation_arguments(opts) if validation_only else arguments(opts)
-        paths = RunPaths(opts.outdir)
-        paths.logs.mkdir(parents=True)
+        opts.outdir.parent.mkdir(parents=True, exist_ok=True)
+        if opts.keep_work:
+            paths = RunPaths(opts.outdir)
+            paths.logs.mkdir(parents=True)
+        else:
+            scratch = TemporaryDirectory(prefix=".awgds-", dir=opts.outdir.parent)
+            paths = RunPaths(Path(scratch.name) / "analysis")
+            paths.root.mkdir()
         log_file = paths.logs / "run.log"
         fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
-        handlers = [logging.StreamHandler(), logging.FileHandler(log_file, encoding="utf-8")]
+        console = logging.StreamHandler()
+        console.addFilter(lambda record: record.levelno >= logging.WARNING or getattr(record, "progress", False))
+        console.setFormatter(ConsoleFormatter())
+        handlers = [console]
+        if opts.keep_work:
+            handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
         LOG.setLevel(logging.INFO)
         LOG.propagate = False
         for handler in handlers:
+            if handler is console:
+                LOG.addHandler(handler)
+                continue
             handler.stream.write(f"{LOGO}\nAWGDS v{__version__} | Ancient Whole-Genome Duplication Search\n\n")
             handler.flush()
             handler.setFormatter(fmt)
             LOG.addHandler(handler)
-        runner = None if validation_only else Runner(paths.logs / "tools")
+        runner = None if validation_only else Runner(paths.logs / "tools", opts.keep_work)
         manifest = {"software": "AWGDS", "version": __version__, "status": "running",
                     "output_layout": paths.layout, "mode": "validate" if validation_only else "scan",
                     "configuration": vars(opts), "commands": runner.commands if runner else []}
         if validation_only:
             manifest["source_run"] = opts.run
-        as_json(paths.manifest, manifest)
+        if opts.keep_work:
+            as_json(paths.manifest, manifest)
         LOG.info("Mode: %s | Threads: %d | Output directory: %s",
-                 "validate saved results" if validation_only else "full scan", opts.threads, paths.root)
+                 "validate saved results" if validation_only else "full scan", opts.threads, opts.outdir)
+        mode = "validation" if validation_only else "analysis"
+        print(f"AWGDS {__version__}\nStarting {mode}...", file=sys.stderr)
         if validation_only:
             validate_existing(opts, *configs, paths, manifest)
         else:
-            workflow(opts, configs, paths, runner, manifest)
+            workflow(opts, paths, runner, manifest)
         manifest["status"] = "completed"
         manifest["phase"] = "completed"
         manifest["elapsed_seconds"] = round(time.monotonic() - started, 3)
-        manifest["outputs"] = paths.result_paths()
-        as_json(paths.manifest, manifest)
+        if opts.keep_work:
+            manifest["outputs"] = paths.result_paths()
+            as_json(paths.manifest, manifest)
+        else:
+            publish = Path(scratch.name) / "results"
+            publish_core(paths, publish)
+            # A competing run or a user file must never be overwritten.
+            check_output(opts.outdir, ())
+            if opts.outdir.exists():
+                opts.outdir.rmdir()
+            publish.rename(opts.outdir)
         adi = manifest["adi"]
-        LOG.info("Completed in %.1f s | %d ranked branches | %d recommended | %d validated",
+        LOG.info("Completed in %.1f s | %d internal branches | %d recommended | %d tested",
                  manifest["elapsed_seconds"], adi["branches"], len(adi["recommended"]),
                  manifest.get("wgd", {}).get("examined_branches", 0))
-        LOG.info("Branch summary  %s", paths.summary)
+        LOG.info("Branch summary  %s", opts.outdir / "summary.tsv")
+        show_results(opts, manifest, paths.summary)
+        if not opts.keep_work:
+            return 0
         if validation_only:
             LOG.info("Source pairs   %s", configs[0].pairs)
         else:
@@ -757,7 +648,7 @@ def main(argv=None):
                 LOG.exception("Analysis failed: %s", error)
         else:
             print(f"awgds: error: {error}", file=sys.stderr)
-        if manifest is not None:
+        if manifest is not None and opts.keep_work:
             manifest.update(status="interrupted" if isinstance(exc, KeyboardInterrupt) else "failed", error=error)
             try:
                 as_json(paths.manifest, manifest)
@@ -768,3 +659,5 @@ def main(argv=None):
         for handler in handlers:
             LOG.removeHandler(handler)
             handler.close()
+        if scratch is not None:
+            scratch.cleanup()

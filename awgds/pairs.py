@@ -149,11 +149,12 @@ def extract_pairs(events, families, tree, hits, replicons, folder, observations_
     contributes = np.zeros((len(families), len(tree.scored)), dtype=np.float64)
     metric_rows = {}
     with ExitStack() as stack:
-        event_rows = tsv_writer(stack.enter_context(open_text(folder.parent/"events.tsv.gz", "w")),
-            ("node","parent","orthogroup","gene_tree_node","support","type","left_species_with_pairs",
-             "right_species_with_pairs","n_gene_pairs","eligible_species_pairs","used_in_adi"))
-        observations = tsv_writer(stack.enter_context(open_text(observations_file, "w")),
-            ("node","orthogroup","left_species","right_species"))
+        if opts.keep_work:
+            event_rows = tsv_writer(stack.enter_context(open_text(folder.parent/"events.tsv.gz", "w")),
+                ("node","parent","orthogroup","gene_tree_node","support","type","left_species_with_pairs",
+                 "right_species_with_pairs","n_gene_pairs","eligible_species_pairs","used_in_adi"))
+            observations = tsv_writer(stack.enter_context(open_text(observations_file, "w")),
+                ("node","orthogroup","left_species","right_species"))
         best = best_partners(hits) if opts.rbh else None
         for step,b in enumerate([*tree.scored,tree.root], 1):
             br = tree.branches[b]
@@ -196,8 +197,9 @@ def extract_pairs(events, families, tree, hits, replicons, folder, observations_
                                          x.model.gene if x.model else "",y.model.gene if y.model else "",
                                          x.model.transcript if x.model else "",y.model.transcript if y.model else "",
                                          *locate(x.model), *locate(y.model), rx,ry,*hit_fields(hits,x,y)))
-                    event_rows.writerow((b,br.parent,event.group,event.split,event.support,event.kind,
-                                         ",".join(left),",".join(right),len(selected),len(left)*len(right),int(used)))
+                    if opts.keep_work:
+                        event_rows.writerow((b,br.parent,event.group,event.split,event.support,event.kind,
+                                             ",".join(left),",".join(right),len(selected),len(left)*len(right),int(used)))
                     if ei % 2000 == 0:
                         LOG.info("Branch %s: processed %d/%d duplication events", b, ei, len(events[b]))
             n_records = sum(mask.bit_count() for mask in support_masks.values())
@@ -205,7 +207,7 @@ def extract_pairs(events, families, tree, hits, replicons, folder, observations_
             if b in branch_index:
                 for g, mask in sorted(support_masks.items()):
                     contributes[family_index[g],branch_index[b]] = mask.bit_count()/len(pairs)
-                    while mask:
+                    while opts.keep_work and mask:
                         low = mask & -mask
                         u,v = pairs[low.bit_length()-1]
                         observations.writerow((b,g,u,v))

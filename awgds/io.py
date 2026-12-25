@@ -50,7 +50,7 @@ def file_key(path):
     return Path(path).name.split(".", 1)[0]
 
 
-def genomes_and_annotations(genome_dir, gff_dir):
+def annotations(gff_dir):
     def scan(folder, suffixes):
         if not folder.is_dir():
             raise InputError(f"Input directory does not exist: {folder}")
@@ -70,13 +70,10 @@ def genomes_and_annotations(genome_dir, gff_dir):
         if not found:
             raise InputError(f"No input files ending in {', '.join(suffixes)} (optionally .gz) in {folder}")
         return found
-
-    genomes = scan(genome_dir, (".fna", ".fa", ".fasta", ".fas"))
     gffs = scan(gff_dir, (".gff", ".gff3"))
-    same_names(genomes, gffs, "genome filenames", "GFF filenames")
-    if len(genomes) < 4:
-        raise InputError("At least four species are needed to compare two non-root internal branches.")
-    return {key: (genomes[key], gffs[key]) for key in sorted(genomes)}
+    if len(gffs) < 4:
+        raise InputError("At least four species are required for ADI.")
+    return gffs
 
 
 def same_names(expected, actual, expected_name, actual_name):
@@ -108,7 +105,8 @@ def executable(command):
 class Runner:
     """Keep complete logs on disk and report progress for long-running commands."""
 
-    def __init__(self, log_dir):
+    def __init__(self, log_dir, keep_logs=False):
+        self.keep_logs = keep_logs
         self.log_dir = log_dir
         self.commands = []
 
@@ -124,7 +122,7 @@ class Runner:
                   "stdout": str(output or log_file)}
         self.commands.append(record)
         if not quiet:
-            LOG.info("Starting %s (log: %s)", name, log_file.name)
+            LOG.info("Starting %s", name)
         started = last = time.monotonic()
         with log_file.open("wb") as diagnostics:
             diagnostics.write(("$ " + shlex.join(argv) + "\n").encode("utf-8"))
@@ -170,7 +168,8 @@ class Runner:
             with log_file.open("rb") as stream:
                 stream.seek(max(0, log_file.stat().st_size - 4096))
                 tail = stream.read().decode("utf-8", "replace").strip().splitlines()[-6:]
-            raise InputError(f"{name} exited with status {code}; see {log_file}\n" + "\n".join(tail))
+            detail = f" See {log_file}" if self.keep_logs else " Use --keep-work to save diagnostics."
+            raise InputError(f"{name} exited with status {code}.{detail}\n" + "\n".join(tail))
         if not quiet:
             LOG.info("Finished %s in %.1f s", name, time.monotonic()-started)
 

@@ -50,6 +50,8 @@ class OrthoResults:
         if not path.is_file():
             raise InputError(f"Missing {path}; the node labels link duplications to branches.")
         self.tree = SpeciesTree(path, species)
+        if read_working_ids:
+            self.branch_lengths = self.tree.substitution_lengths()
         self.duplications = tab_file(self.root, DUP_FILE)
         self.groups = self.load_groups()
         if not self.groups:
@@ -95,7 +97,7 @@ class OrthoResults:
                     assigned = self.numeric.get(token)
                     if assigned is None or assigned[0] != s:
                         raise InputError(f"{path}: FASTA ID {token!r} cannot be linked to {s} via SequenceIDs.txt. "
-                                         "Use --retranslate for the supplied genome/GFF proteins.")
+                                         "Restore matching WorkingDirectory files.")
                     gene = assigned[1]
                     protein = sequence.upper().removesuffix("*")
                     if len(protein) < minimum or "*" in protein:
@@ -166,8 +168,8 @@ class OrthoResults:
             groups[g] = Group(members, counts[g] if g in counts else
                               {s: len(a) for s,a in members.items()})
         if not genes:
-            LOG.warning("No OrthoFinder gene membership table. Same-OG evidence comes from "
-                        "the Duplications.tsv row and available name mappings.")
+            raise InputError("Missing orthogroup memberships. Restore Orthogroups/Orthogroups.tsv "
+                             "or the root hierarchical orthogroup table for chromosome anchoring.")
         return groups
 
 
@@ -256,7 +258,7 @@ class GeneResolver:
             self.unmapped.add(key)
             if not self.allow_missing:
                 raise InputError(f"OrthoFinder gene {raw!r} ({species}/{identifier}) has no GFF CDS match. "
-                                 "Check that the assembly/annotation versions match, or use --gene-id-map.")
+                                 "Check GFF3 identifiers against the OrthoFinder proteins.")
         gene = Gene(species, identifier, raw, model)
         self.cache[key] = gene
         return gene
@@ -269,12 +271,12 @@ class GeneResolver:
         return gene.identifier in names or gene.raw in names
 
 
-def protein_sequence(archives, species, identifier, model=None, alternate=None):
+def protein_sequence(archives, species, identifier, alternate=None):
     if archives is not None:
         sequences = archives[species]
         prefixed = identifier.removeprefix(species + "_")
         return sequences.get(identifier) or sequences.get(alternate) or sequences.get(prefixed, "")
-    return model.translation if model is not None else ""
+    return ""
 
 
 def locate_annotation(proteome, identifier, allow_ambiguous_skip=False):

@@ -17,13 +17,13 @@ from awgds.wgd_linkage import linkage_test, phase_agreement, rng_for
 from fixture import CLADES, LABELLED, SPECIES, write
 
 
-def data(root, nested=False, distinct=False):
-    names = [f"chr{i}" for i in range(1, 7)]
-    sequences = {s: {c: [] for c in names} for s in SPECIES}
+def data(root, nested=False, distinct=False, pattern=None):
+    names = [f"chr{i}" for i in range(1, 10 if pattern else 7)]
+    offsets = {s: dict.fromkeys(names, 0) for s in SPECIES}
     annotations = {s: [] for s in SPECIES}
     membership, counts, events = [], [], []
     focal_nodes = ["N2", "N1"] if nested else ["N2"]
-    focal_families = [(node, False) for node in focal_nodes for _ in range(54)]
+    focal_families = [(node, False) for node in focal_nodes for _ in range(162 if pattern else 54)]
     if distinct:
         focal_families.extend(("N2", True) for _ in range(45))
     families = focal_families + [(node, False) for node in CLADES if node not in focal_nodes for _ in range(4)]
@@ -38,14 +38,22 @@ def data(root, nested=False, distinct=False):
             ca, cb = names[source], names[other + 3]
             if node == "N2" and s == "Taxon_B":
                 ca, cb = cb, ca
+            if pattern and node == "N2" and ingroup:
+                # Three independent sets of 18 orthogroups cover each triangle.
+                k = (i // 3) % 3
+                a, b = ((0, 3), (3, 6), (0, 6))[k]
+                if s == "Taxon_B":
+                    a, b = 6-a, 6-b
+                    if pattern == "conflict" and k == 2:
+                        a, b = b, a
+                ca, cb = names[source + a], names[source + b]
             for copy, chromosome in (("a", ca), ("b", cb)):
                 if copy == "b" and not ingroup:
                     continue
                 identifier = f"{family}_{copy}"
-                seq = sequences[s][chromosome]
-                lo = len(seq) * 75 + 1
-                hi = lo + 65
-                seq.append("ATG" + "GCT" * 20 + "TAA" + "A" * 9)
+                lo = offsets[s][chromosome] + 1
+                hi = lo + 302
+                offsets[s][chromosome] += 315
                 annotations[s].extend((
                     f"{chromosome}\ttest\tgene\t{lo}\t{hi}\t.\t+\t.\tID={identifier}",
                     f"{chromosome}\ttest\tmRNA\t{lo}\t{hi}\t.\t+\t.\tID={identifier}.1;Parent={identifier}",
@@ -59,8 +67,6 @@ def data(root, nested=False, distinct=False):
         counts.append("\t".join([family, *map(str, c), str(sum(c))]))
         events.append("\t".join((family, node, "n0", "1", "Non-Terminal", ", ".join(a_ids), ", ".join(b_ids))))
     for s in SPECIES:
-        write(root / "genomes" / f"{s}.softmasked.fna",
-              "".join(f">{name}\n{''.join(parts) or 'N'}\n" for name, parts in sequences[s].items()))
         write(root / "gff" / f"{s}.longest.gff3", "##gff-version 3\n" + "\n".join(annotations[s]) + "\n")
     results = root / "orthofinder"
     prefix = "Orthogroup\t" + "\t".join(SPECIES)
@@ -104,9 +110,47 @@ class ValidationTests(unittest.TestCase):
         return proc
 
     def scan(self, *extras):
-        self.awgds(self.root / "genomes", self.root / "gff", "-o", self.run_dir,
+        self.awgds(self.root / "gff", "--keep-work", "-o", self.run_dir,
                    "--orthofinder-results", self.results, "--no-require-diamond", "--bootstrap", 500,
                    "--wgd-permutations", 99, "--wgd-max-references", 2, *extras)
+
+    def test_default_results_and_plot_inputs(self):
+        from awgds.plotting import load_results, prepare_tree, prepare_chromosomes
+        from awgds.report import RunPaths
+        from awgds.io import InputError
+        self.awgds(self.root / "gff", self.results, "-o", self.run_dir, "--no-require-diamond",
+                   "--bootstrap", 500, "--wgd-permutations", 99)
+        self.assertEqual({p.name for p in self.run_dir.iterdir()},
+                         {"summary.tsv", "chromosome_correspondences.tsv"})
+        evidence = table(self.run_dir / "chromosome_correspondences.tsv")
+        self.assertTrue(evidence)
+        self.assertTrue(all(float(r["adjusted_P_1"]) < 0.05 for r in evidence))
+        self.assertEqual(table(self.run_dir / "summary.tsv")[0]["WGD_assessment"], "Candidate WGD")
+        paths = RunPaths(self.run_dir)
+        tree, scores = load_results(self.results, paths.summary)
+        self.assertEqual(scores["N2"]["wgd_result"], "detected")
+        stage = self.root / "stage"
+        stage.mkdir()
+        prepare_tree(stage, tree, scores)
+        self.assertEqual(table(stage / "tree.tsv")[0]["node"], "N0")
+        self.assertEqual(set(prepare_chromosomes(stage, paths, scores)), {"chromosome_correspondence_N2"})
+        compact = table(paths.summary)
+        self.assertEqual(len(compact[0]), 9)
+        self.assertEqual(compact[0]["chromosome_correspondence"], "1:2")
+        self.assertEqual(compact[0]["supporting_outgroup_chromosomes"], "3")
+        evidence_path = self.run_dir / "chromosome_correspondences.tsv"
+        rows = evidence_path.read_text().splitlines()
+        evidence_path.write_text("\n".join(rows[:-1]) + "\n")
+        with self.assertRaises(InputError):
+            prepare_chromosomes(stage, paths, scores)
+        write(self.results / "Species_Tree/SpeciesTree_rooted_node_labels.txt",
+              LABELLED.replace("Taxon_A", "Changed_species"))
+        with self.assertRaises(InputError):
+            load_results(self.results, paths.summary)
+        write(self.results / "Species_Tree/SpeciesTree_rooted_node_labels.txt",
+              LABELLED.replace("N1:10", "N1:21"))
+        with self.assertRaises(InputError):
+            load_results(self.results, paths.summary)
 
     def test_integrated_validation_shares_chromosomes_and_events(self):
         self.scan()
@@ -144,7 +188,7 @@ class ValidationTests(unittest.TestCase):
         checksum = hashlib.sha256(pairs.read_bytes()).digest()
         write(self.results / "Gene_Duplication_Events/Duplications.tsv", "Unused during revalidation.\n")
         out = self.root / "validation"
-        self.awgds("validate", self.run_dir, "-o", out, "--wgd-permutations", 99,
+        self.awgds("validate", "--keep-work", self.run_dir, "-o", out, "--wgd-permutations", 99,
                    "--wgd-min-shared-chromosomes", 4, "--wgd-max-references", 2)
         result, = [x for x in table(out / "summary.tsv") if x["recommended"] == "yes"]
         self.assertEqual(result["wgd_result"], "not_detected")
@@ -167,7 +211,7 @@ class ValidationTests(unittest.TestCase):
         lines = [f"{s}.softmasked.fna\tchr{i}\n" for s in SPECIES if s != "Taxon_B" for i in range(1, 7)]
         write(info, "species\tseqid\n" + "".join(lines))
         out = self.root / "whitelist"
-        self.awgds("validate", self.run_dir, "-o", out, "--chromosome-info", info, "--wgd-permutations", 99)
+        self.awgds("validate", "--keep-work", self.run_dir, "-o", out, "--chromosome-info", info, "--wgd-permutations", 99)
         result, = [x for x in table(out / "summary.tsv") if x["recommended"] == "yes"]
         self.assertEqual(result["wgd_status"], "insufficient_data")
         self.assertEqual(result["wgd_result"], "NA")
@@ -192,7 +236,7 @@ class ValidationTests(unittest.TestCase):
         write(saved / "summary.tsv", "\t".join(columns) + "\n" + "\n".join(
             "\t".join(row[k] for k in columns) for row in scores) + "\n")
         out = self.root / "legacy_validated"
-        self.awgds("validate", saved, "-o", out, "--wgd-permutations", 99, "--wgd-max-references", 2)
+        self.awgds("validate", "--keep-work", saved, "-o", out, "--wgd-permutations", 99, "--wgd-max-references", 2)
         result, = [x for x in table(out / "summary.tsv") if x["recommended"] == "yes"]
         self.assertEqual(result["wgd_status"], "shared_macrosynteny")
         self.assertEqual(len(table(out / "summary.tsv")), len(scores))
@@ -203,7 +247,7 @@ class ValidationTests(unittest.TestCase):
         self.scan("--no-wgd-validation", "--chromosome-info", info)
         info.rename(self.root / "moved_chromosome_input.txt")
         out = self.root / "saved_map_revalidation"
-        self.awgds("validate", self.run_dir, "-o", out, "--wgd-permutations", 99, "--wgd-max-references", 2)
+        self.awgds("validate", "--keep-work", self.run_dir, "-o", out, "--wgd-permutations", 99, "--wgd-max-references", 2)
         result, = [r for r in table(out / "summary.tsv") if r["recommended"] == "yes"]
         self.assertEqual(result["wgd_status"], "shared_macrosynteny")
         self.assertTrue((self.run_dir / "work/inputs/chromosome_info.txt").is_file())
@@ -228,7 +272,7 @@ class ValidationTests(unittest.TestCase):
         for max_references, expected in ((2, "ancestral_macrosynteny"), (1, "unresolved_nested_signal")):
             with self.subTest(max_references=max_references):
                 out = self.root / f"nested_{max_references}"
-                self.awgds("validate", self.run_dir, "-o", out, "--wgd-permutations", 99,
+                self.awgds("validate", "--keep-work", self.run_dir, "-o", out, "--wgd-permutations", 99,
                            "--wgd-max-references", max_references)
                 scores = {row["node"]: row for row in table(out / "summary.tsv")}
                 self.assertEqual(next(iter(scores)), "N2")
@@ -245,7 +289,7 @@ class ValidationTests(unittest.TestCase):
     def test_distinct_links_can_support_a_second_event(self):
         self.prepare_nested_candidates(distinct=True)
         out = self.root / "distinct"
-        self.awgds("validate", self.run_dir, "-o", out, "--wgd-permutations", 499, "--wgd-max-references", 2)
+        self.awgds("validate", "--keep-work", self.run_dir, "-o", out, "--wgd-permutations", 499, "--wgd-max-references", 2)
         scores = {row["node"]: row for row in table(out / "summary.tsv")}
         self.assertEqual(scores["N1"]["wgd_status"], "shared_macrosynteny")
         self.assertEqual(scores["N2"]["wgd_status"], "shared_macrosynteny")

@@ -3,10 +3,8 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from itertools import product
-import json
 import math
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -14,9 +12,10 @@ from tempfile import TemporaryDirectory
 
 from .cli_help import CommandParser
 from .io import InputError, SPECIES_NAME, executable, open_text, read_table, tsv_writer
-from .phylogeny import SpeciesTree, UNIT_TO_MYR, dated_edge_lengths, natural, parse_tree_file, tip_names
-from .report import RunPaths
-from .wgd import LINK_FIELDS, SHARED_FIELDS, TEST_FIELDS, compare_link_to_ancestors
+from .orthology import TREE_FILE, find_results
+from .phylogeny import SpeciesTree, natural
+from .report import ASSESSMENTS, CORE_FIELDS, EVIDENCE_FIELDS, RunPaths
+from .wgd import LINK_FIELDS, SHARED_FIELDS, compare_link_to_ancestors
 
 
 class FigureUnavailable(InputError):
@@ -29,203 +28,60 @@ class PhaseMatch:
     right_pair: frozenset[str]
     families: int
     independent: bool | None = None
+    size: int = 0
+    swapped: bool = False
 
 
 def parser():
-    p = CommandParser(prog="awgds plot", usage="%(prog)s RUN [options]",
-        description="Draw editable SVG and PDF figures from saved AWGDS results.",
-        examples=("awgds plot results/",
-                  "awgds plot results/ --figure chromosomes --node N2",
-                  "awgds plot results/ --figure tree --rooting unrooted"))
-    required = p.add_argument_group("Required input and output")
-    required.add_argument("run", type=Path, metavar="RUN",
-                          help="completed AWGDS output directory. Figures are written to RUN/figures/")
-    general = p.general_options()
-    general.add_argument("--figure", choices=("both", "tree", "chromosomes"), default="both",
-                         help="figure type to draw (default: both)")
-    general.add_argument("--rscript", metavar="PATH", default="Rscript", help="Rscript executable (requires svglite)")
-    tree = p.add_argument_group("Time tree")
-    tree.add_argument("--clock", metavar="NAME", help="saved clock name (default: prefer independent rates)")
-    tree.add_argument("--rooting", choices=("midpoint", "outgroup", "unrooted", "original"),
-                      help="display rooting (default: midpoint, or outgroup when specified)")
-    tree.add_argument("--outgroup", metavar="SPECIES", action="append", default=[],
-                      help="exact species key, repeat for an outgroup clade")
-    tree.add_argument("--source-run", metavar="DIR", type=Path,
-                      help="original full run if its path in the validation metadata has moved")
-    chromosomes = p.add_argument_group("Chromosome correspondence")
-    chromosomes.add_argument("--node", metavar="NODE", help="draw a single chromosome panel for this branch")
-    chromosomes.add_argument("--all-chromosomes", action="store_true",
-                             help="include archived chromosomes with no significant correspondence")
-    chromosomes.add_argument("--genome-labels", metavar="TSV", type=Path,
-                             help="override display names with species and genome_id columns")
+    p = CommandParser(prog="awgds plot", usage="%(prog)s ORTHOFINDER AWGDS",
+                      description="Draw the rooted OrthoFinder tree and supported chromosome panels in AWGDS/figures/.")
+    required = p.add_argument_group("Required directories")
+    required.add_argument("orthofinder", type=Path, metavar="ORTHOFINDER", help="same OrthoFinder results as the scan")
+    required.add_argument("run", type=Path, metavar="AWGDS", help="AWGDS output containing summary.tsv")
+    p.general_options()
     return p
 
 
-def completed_run(path):
-    try:
-        with open_text(path / "run.json") as stream:
-            report = json.load(stream)
-    except (OSError, ValueError) as exc:
-        raise InputError(f"{path}: expected a readable AWGDS run.json.") from exc
-    if not isinstance(report, dict) or report.get("status") != "completed":
-        raise InputError(f"{path}: plotting requires a completed AWGDS run.")
-    return RunPaths.from_manifest(path, report), report
-
-
-def dating_source(paths, report, override):
-    if report.get("mode") != "validate":
-        if override is not None:
-            raise InputError("--source-run applies to output from awgds validate.")
-        return paths, report
-    recorded = report.get("source_run")
-    location = (override.expanduser().resolve() if override is not None else
-                paths.root / Path(recorded).expanduser() if recorded else None)
-    if location is None or not (location / "run.json").is_file():
-        raise FigureUnavailable("Original dating run unavailable. Provide --source-run DIR.")
-    source, manifest = completed_run(location.resolve())
-    if manifest.get("mode") == "validate":
-        raise InputError("--source-run must identify the original full analysis.")
-    return source, manifest
-
-
-def independent_clock(name):
-    return bool(re.fullmatch(r"(?:independent(?:[_-](?:rates|clock))?|ir|clock[_-]?2(?:_chain\d+(?:_attempt\d+)?)?)",
-                             name.casefold()))
-
-
-def saved_clock(report, requested):
-    clocks = [clock for clock in report.get("clocks", []) if clock.get("length_unit") == "Myr"]
-    if not clocks:
-        raise FigureUnavailable("The run has no saved time-calibrated clock.")
-    if requested:
-        clock = next((clock for clock in clocks if clock["name"] == requested), None)
-        if clock is None:
-            raise InputError(f"Unknown dated clock {requested!r}. Available: "
-                             + ", ".join(clock["name"] for clock in clocks))
-        return clock
-    return next((clock for clock in clocks if independent_clock(clock["name"])), clocks[0])
-
-
-def archived_trees(paths, report, clock):
-    name = clock["name"]
-    imported = report.get("preserved_clock_inputs", {}).get(name)
-    if imported:
-        source = paths.root / imported["tree_or_report"]
-        unit = imported["input_unit"]
-        if unit not in UNIT_TO_MYR:
-            raise InputError(f"Unknown input time unit {unit!r} for clock {name!r}.")
-        if not source.is_file():
-            raise FigureUnavailable(f"The archived time tree for {name!r} is missing: {source}")
-        return [source], unit
-
-    work = paths.trees / "mcmctree"
-    attempts = work / "sampling_attempts.tsv"
-    if attempts.is_file():
-        accepted = [row for row in read_table(attempts, ("clock", "status", "chain_1", "chain_2"))
-                    if row["clock"] == name and row["status"] == "passed"]
-        if not accepted:
-            raise FigureUnavailable(f"No accepted MCMCtree attempt for clock {name!r}.")
-        chains = [work / accepted[-1][key] for key in ("chain_1", "chain_2")]
-        candidates = [chain / ("FigTree.tre" if (chain / "FigTree.tre").is_file() else "mcmctree.out")
-                      for chain in chains]
-    else:
-        # Older automatic runs record the report path and trace paths in the clock entry.
-        reports = re.split(r";\s+", clock.get("source", ""))
-        candidates = [work / Path(raw.replace("\\", "/")).parent.name / "FigTree.tre"
-                      for raw in reports if raw.endswith(("mcmctree.out", "mcmc.txt"))]
-        candidates = list(dict.fromkeys(candidates))
-    files = [path for path in candidates if path.is_file()]
-    if not files:
-        raise FigureUnavailable(f"No archived MCMCtree chronogram for clock {name!r}.")
-    return files, "100Myr"
-
-
-def tree_graph(tree, lengths):
-    graph = {node: [] for node in tree.clades}
-    for child, parent in tree.parent.items():
-        length = lengths[child]
-        graph[parent].append((child, length, child))
-        graph[child].append((parent, length, child))
-    return graph
-
-
-def walk(graph, start):
-    """Return a traversal with parents, original edge IDs and cumulative distances."""
-    parents, depths = {}, {start: 0.0}
-    pending = [(start, "", 0.0, "")]
-    while pending:
-        node, parent, length, edge = pending.pop()
-        parents[node] = (parent, length, edge)
-        if parent:
-            depths[node] = depths[parent] + length
-        pending.extend((child, node, distance, key) for child, distance, key in reversed(graph[node])
-                       if child != parent)
-    return parents, depths
-
-
-def split_edge(graph, a, b, offset):
-    _, length, edge = next(item for item in graph[a] if item[0] == b)
-    tolerance = 1e-10 * max(1.0, length)
-    if offset <= tolerance:
-        return a
-    if length - offset <= tolerance:
-        return b
-    root = "@plot_root"
-    graph[a] = [item for item in graph[a] if item[0] != b] + [(root, offset, edge)]
-    graph[b] = [item for item in graph[b] if item[0] != a] + [(root, length - offset, edge)]
-    graph[root] = [(a, offset, edge), (b, length - offset, edge)]
-    return root
-
-
-def display_root(tree, graph, mode, outgroup):
-    if mode in {"original", "unrooted"}:
-        return tree.root
-    if mode == "outgroup":
-        unknown = outgroup - tree.species
-        if unknown or outgroup == tree.species:
-            raise InputError("Outgroup must be a proper subset of the tree tips. "
-                             f"Unknown species: {', '.join(sorted(unknown)) or 'none'}.")
-        out, inside = next(((node, parent) for node, parent in tree.parent.items()
-                            if tree.descendants[node] == outgroup), (None, None))
-        if out is None:
-            inside, out = next(((node, parent) for node, parent in tree.parent.items()
-                                if tree.species - tree.descendants[node] == outgroup), (None, None))
-        if out is None:
-            raise InputError("The selected outgroup must be separated by one edge of the species tree.")
-        if tree.root in (out, inside):
-            return tree.root
-        distance = next(length for neighbor, length, _ in graph[out] if neighbor == inside)
-        if distance == 0:
-            raise InputError("The selected outgroup has a zero-length stem; choose another rooting.")
-        return split_edge(graph, out, inside, distance / 2)
-
-    # The midpoint of a longest tip-to-tip path is the midpoint root.
-    _, depths = walk(graph, tree.root)
-    tips = sorted(tree.species)
-    heights = [depths[tip] for tip in tips]
-    # Rounded MCMCtree branch lengths can displace the midpoint by a tiny
-    # fraction of a branch. Keep an already ultrametric root at that precision.
-    if max(heights) - min(heights) <= max(1e-7, max(heights) * 1e-6):
-        return tree.root
-    start = max(tips, key=depths.get)
-    parents, depths = walk(graph, start)
-    end = max(tips, key=depths.get)
-    midpoint = depths[end] / 2
-    node = end
-    while parents[node][0]:
-        parent = parents[node][0]
-        if depths[parent] <= midpoint <= depths[node]:
-            return split_edge(graph, parent, node, midpoint - depths[parent])
-        node = parent
-    return tree.root
-
-
-def age_interval(older, younger):
-    for precision in range(4, 10):
-        a, b = (f"{v:.{precision}g}" for v in (older, younger))
-        if a != b:
-            break
-    return f"{b}-{a} Ma"
+def load_results(folder, summary):
+    fields = ("node", "parent", "branch_length", "left_species", "right_species", "adi_raw",
+              "recommended", "wgd_result", "wgd_diagnostic")
+    with open_text(summary) as f:
+        compact = f.readline().startswith("branch\t")
+    scores = {}
+    for row in read_table(summary, CORE_FIELDS if compact else fields):
+        if compact:
+            assessment = row["WGD_assessment"].split(" (")[0]
+            row.update(node=row["branch"], adi_raw=row["ADI"],
+                       recommended="no" if row["WGD_assessment"] in
+                       (ASSESSMENTS["adi_not_scored"], ASSESSMENTS["adi_below_threshold"]) else "yes",
+                       wgd_result="detected" if assessment == "Candidate WGD" else "NA")
+        node = row["node"]
+        if node in scores:
+            raise InputError(f"{summary}: duplicate branch {node}.")
+        scores[node] = row
+    if not scores:
+        raise InputError(f"{summary}: no branches to plot.")
+    path = folder / TREE_FILE
+    if not path.is_file():
+        path = find_results(folder) / TREE_FILE
+    tree = SpeciesTree(path, None)
+    tree.substitution_lengths()
+    if set(scores) != set(tree.scored):
+        raise InputError("The OrthoFinder and AWGDS directories contain different branch IDs.")
+    for node, row in scores.items():
+        branch = tree.branches[node]
+        if compact:
+            children = row["daughter_clades"].split(",")
+            actual = [tree.names[x] for x in tree.clades[node].clades]
+            if sorted(children) != sorted(actual):
+                raise InputError(f"OrthoFinder tree and AWGDS summary disagree at {node}.")
+            row.update(parent=branch.parent, left_species=",".join(sorted(tree.descendants[children[0]])),
+                       right_species=",".join(sorted(tree.descendants[children[1]])))
+        sides = {frozenset(row[key].split(",")) for key in ("left_species", "right_species")}
+        if (row["parent"] != branch.parent or sides != {frozenset(branch.left), frozenset(branch.right)}
+                or not math.isclose(float(row["branch_length"]), tree.clades[node].branch_length, rel_tol=1e-10)):
+            raise InputError(f"OrthoFinder tree and AWGDS summary disagree at {node}. Check the two directories.")
+    return tree, scores
 
 
 def wgd_detected(row):
@@ -234,83 +90,47 @@ def wgd_detected(row):
     return row.get("wgd_status") == "shared_macrosynteny"
 
 
-def prepare_tree(stage, paths, report, scores, opts):
-    source, metadata = dating_source(paths, report, opts.source_run)
-    clock = saved_clock(metadata, opts.clock)
-    files, unit = archived_trees(source, metadata, clock)
-    if not source.species_tree.is_file():
-        raise FigureUnavailable(f"Labelled analysis tree is missing: {source.species_tree}")
-    taxa = ({row["species"] for row in read_table(paths.input_files, ("species",))}
-            if paths.input_files.is_file() else tip_names(parse_tree_file(source.species_tree)))
-    tree = SpeciesTree(source.species_tree, taxa)
-    if not set(scores) <= set(tree.scored):
-        raise InputError("The supplied analysis tree and summary have different branch labels.")
-    for node, score in scores.items():
-        if score.get("parent", tree.parent[node]) != tree.parent[node]:
-            raise InputError(f"The supplied analysis tree and summary disagree at {node}.")
-    projected = [dated_edge_lengths(tree, file, unit) for file in files]
-    lengths = {node: math.fsum(edges[node] for edges in projected) / len(projected)
-               for node in tree.parent}
-    graph = tree_graph(tree, lengths)
-    _, original_depth = walk(graph, tree.root)
-    root_age = max(original_depth[tip] for tip in taxa)
-    root = display_root(tree, graph, opts.rooting, set(opts.outgroup))
-    parents, depth = walk(graph, root)
-    heights = [depth[tip] for tip in taxa]
-    span = max(heights)
-    axis = "scale" if opts.rooting == "unrooted" else "age"
-    if axis == "age" and span - min(heights) > max(1e-7, span * 1e-4):
-        axis = "distance"
-
-    labels = {}
-    for node, row in scores.items():
-        status = row.get("wgd_status")
-        detected = wgd_detected(row)
-        if row.get("wgd_diagnostic") in {"ancestral_signal", "nested_signal_unresolved"} or (
-                "wgd_diagnostic" not in row and status in {"ancestral_macrosynteny", "unresolved_nested_signal"}):
-            continue
-        if row["recommended"] != "yes" and not detected:
-            continue
-        kind = "wgd" if detected else "candidate"
-        adi = float(row["adi_raw"])
-        if not math.isfinite(adi):
-            raise InputError(f"Invalid ADI for {node}.")
-        interval = age_interval(root_age - original_depth[tree.parent[node]],
-                                max(0., root_age - original_depth[node])) if kind == "wgd" else ""
-        labels[node] = (f"{node}  ADI {adi:.4g}", kind, interval)
-    # When a new root splits a marked edge, color both segments and label only the longer one.
-    anchor = {}
-    for node, (_, length, original) in parents.items():
-        if original in labels and (original not in anchor or anchor[original][1] < length):
-            anchor[original] = (node, length)
-    with open_text(stage / "tree.tsv", "w") as f:
-        out = tsv_writer(f, ("node", "parent", "length", "tip", "label", "kind", "age"))
-        for node, (parent, length, original) in parents.items():
-            label, kind, age = labels.get(original, ("", "", ""))
-            if label and anchor[original][0] != node:
-                label, age = "", ""
-            out.writerow((node, parent, length, node if node in taxa else "", label, kind, age))
-    with open_text(stage / "tree_info.tsv", "w") as f:
-        tsv_writer(f, ("axis", "span")).writerow((axis, span))
-    scale = {"age": "age axis", "distance": "root-distance axis", "scale": "branch-length scale"}[axis]
-    return {"time_tree": f"Time tree: {clock['name']} ({opts.rooting}; {len(files)} saved tree(s), {scale})"}
+def prepare_tree(stage, tree, scores):
+    """Keep the OrthoFinder root and the original association of each score with its edge."""
+    with open_text(stage / "tree.tsv", "w") as stream:
+        writer = tsv_writer(stream, ("node", "parent", "length", "tip", "label", "kind"))
+        for clade in tree.tree.find_clades(order="preorder"):
+            node = tree.names[clade]
+            length = 0 if node == tree.root else clade.branch_length
+            if length is None or not math.isfinite(length) or length < 0:
+                raise InputError(f"Cannot draw {node}: missing or invalid OrthoFinder branch length.")
+            row = scores.get(node)
+            label, kind = "", ""
+            if row and (wgd_detected(row) or row["recommended"] == "yes"):
+                kind = "wgd" if wgd_detected(row) else "candidate"
+                adi = float(row["adi_raw"])
+                if not math.isfinite(adi):
+                    raise InputError(f"Invalid ADI for {node}.")
+                label = f"{node}  ADI {adi:.4g}"
+            writer.writerow((node, tree.parent.get(node, ""), length, node if clade.is_terminal() else "",
+                             label, kind))
+    return {"species_tree": "Species tree with the OrthoFinder root"}
 
 
 def phase_support(path, nodes, minimum_events):
     """Keep the exact passing pairs reported for each branch and species trio."""
     result = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    selected = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     if path.is_file():
-        for row in read_table(path, SHARED_FIELDS[:-2]):
+        for row in read_table(path, SHARED_FIELDS[:-3]):
             if row["node"] not in nodes:
                 continue
             families = int(row["phase_consistent_families"])
             if row.get("passes", str(int(families >= minimum_events))) != "1":
                 continue
             trio = row["reference"], row["left_target"], row["right_target"]
-            result[row["node"]][trio][row["reference_chromosome"]].append(PhaseMatch(
+            size = int(row.get("combination_size") or 0)
+            table = selected if size >= 2 else result
+            table[row["node"]][trio][row["reference_chromosome"]].append(PhaseMatch(
                 frozenset((row["left_chromosome_1"], row["left_chromosome_2"])),
                 frozenset((row["right_chromosome_1"], row["right_chromosome_2"])),
-                families, row["independent"] == "1" if "independent" in row else None))
+                families, row["independent"] == "1" if "independent" in row else None, size, row["swap_target_chromosomes"] == "1"))
+    result.update(selected)
     return result
 
 
@@ -350,25 +170,6 @@ def choose_trio(targets, significant, phased, allow_unlinked):
     return best
 
 
-def genome_labels(paths, species_names, override):
-    labels = {species: species for species in species_names}
-    if paths.input_files.is_file():
-        for row in read_table(paths.input_files, ("species", "genome")):
-            if row["species"] in labels:
-                labels[row["species"]] = Path(row["genome"].replace("\\", "/")).name or row["species"]
-    if override is not None:
-        seen = set()
-        for row in read_table(override, ("species", "genome_id")):
-            species, label = row["species"], row["genome_id"].strip()
-            if species in seen or not label or any(ch in label for ch in "\t\r\n"):
-                raise InputError(f"{override}: each species needs one nonempty, single-line genome ID.")
-            seen.add(species)
-            if species in labels:
-                labels[species] = label
-    return {species: re.sub(r"\.(?:fa|fna|fasta|fas)(?:\.gz)?$", "", label, flags=re.I) or species
-            for species, label in labels.items()}
-
-
 def chromosome_links(path, selected):
     """Expand each tested one-to-two association to two connections for its branch."""
     links = {node: {} for node in selected}
@@ -393,77 +194,177 @@ def chromosome_links(path, selected):
     return links
 
 
-def prepare_chromosomes(stage, paths, report, scores, opts):
-    tests, links, chromosomes = (paths.chromosome_table(k) for k in ("tests", "links", "chromosomes"))
-    if opts.node and opts.node not in scores:
-        raise InputError(f"Unknown scored branch {opts.node!r} in {paths.summary}.")
-    if not all(path.is_file() for path in (tests, links, chromosomes)):
-        raise FigureUnavailable("The run has no saved chromosome-validation tables.")
+def select_panels(paths, scores):
+    links = paths.root / "chromosome_correspondences.tsv"
+    shared_path = paths.root / "shared_chromosome_correspondences.tsv"
+    if not links.exists():
+        links = paths.chromosome_table("links")
+        shared_path = paths.chromosome_table("shared")
+    if not links.is_file() or not shared_path.is_file():
+        if any(wgd_detected(row) for row in scores.values()):
+            raise InputError("Chromosome evidence files are missing for a supported WGD branch.")
+        return {}
     ranked = sorted(scores, key=lambda n: -float(scores[n]["adi_raw"])
                     if scores[n]["recommended"] == "yes" else math.inf)
     wgd_nodes = [node for node in ranked if wgd_detected(scores[node])]
-    order = [opts.node] if opts.node else wgd_nodes or ranked
+    order = wgd_nodes or ranked
     nodes = set(order)
     if any(not SPECIES_NAME.fullmatch(node) for node in nodes):
         raise InputError("Chromosome figure branch names must use letters, digits, underscores or hyphens.")
     targets = defaultdict(lambda: defaultdict(lambda: {"left": {}, "right": {}}))
-    for row in read_table(tests, TEST_FIELDS):
-        if row["node"] in nodes and row["status"] == "tested":
-            targets[row["node"]][row["reference"]][row["daughter_side"]][row["target"]] = int(row["anchored_families"])
     ancestors = {node: tuple(parent for parent in scores[node].get("wgd_ancestor_nodes", "").split(",")
                             if parent in wgd_nodes) if node in wgd_nodes else () for node in nodes}
     ancestor_nodes = {parent for parents in ancestors.values() for parent in parents}
-    minimum = int(report.get("configuration", {}).get("wgd_min_shared_events", 3))
-    phased = phase_support(paths.chromosome_table("shared"), nodes | ancestor_nodes, minimum)
+    phased = phase_support(shared_path, nodes | ancestor_nodes, 3)
     ancestor_references = {node: {(trio[0], chromosome) for trio, matches in phased[node].items()
                                   for chromosome in matches} for node in ancestor_nodes}
     profiles = defaultdict(lambda: defaultdict(set))
     significant = defaultdict(lambda: defaultdict(set))
+    tests = paths.chromosome_table("tests")
+    anchors = {}
+    if tests.is_file():
+        anchors = {(r["node"], r["reference"], r["target"]): r["anchored_families"]
+                   for r in read_table(tests, ("node", "reference", "target", "anchored_families"))}
     for row in read_table(links, LINK_FIELDS):
         if row["significant"] != "1":
             continue
         node, reference, target, chromosome = (row[k] for k in ("node", "reference", "target", "reference_chromosome"))
         if node in nodes:
+            side = row["daughter_side"]
+            if side not in ("left", "right") or target not in scores[node][side + "_species"].split(","):
+                raise InputError(f"Inconsistent species or daughter side in {links}: {node}, {target}.")
+            targets[node][reference][side][target] = int(
+                row.get("anchored_families") or anchors.get((node, reference, target), 0))
             significant[node][reference, target].add(chromosome)
         if (reference, chromosome) in ancestor_references.get(node, ()):
             profiles[node][reference, target, chromosome].add(
                 frozenset((row["target_chromosome_1"], row["target_chromosome_2"])))
     classify_independent_matches(phased, ancestors, profiles)
     selected = {}
-    requirement = "tested comparisons" if opts.all_chromosomes else "significant links"
     for node in order:
-        trio = choose_trio(targets[node], significant[node], phased[node], opts.all_chromosomes)
+        trio = choose_trio(targets[node], significant[node], phased[node], False)
         if trio is not None:
             selected[node] = (trio, phased[node].get(trio, {}))
             if not wgd_nodes:
                 break
-        elif not opts.node and wgd_nodes:
-            print(f"awgds plot: skipping {node}: no trio with {requirement} on both daughter sides.",
-                  file=sys.stderr)
-    if not selected:
-        branch = f" at {opts.node}" if opts.node else ""
-        raise FigureUnavailable(f"No trio with {requirement} on both daughter sides{branch}.")
+        elif wgd_nodes:
+            raise InputError(f"Missing two-sided chromosome evidence for supported branch {node}.")
+    return selected
 
-    connections = chromosome_links(links, selected)
+
+def write_evidence(paths, selected, output):
+    """Join the two significant pairs in the orientation supported by shared events."""
+    import json
+    links = defaultdict(dict)
+    for r in read_table(paths.chromosome_table("links"), LINK_FIELDS):
+        node = r["node"]
+        if node not in selected or r["significant"] != "1":
+            continue
+        ref, left, right = selected[node][0]
+        side = r["daughter_side"]
+        if ref != r["reference"] or r["target"] != (left if side == "left" else right):
+            continue
+        pair = (r["target_chromosome_1"], r["target_chromosome_2"])
+        links[node, r["reference_chromosome"]][side, pair] = r["max_adjusted_p"]
+
+    with open_text(output, "w") as stream:
+        writer = tsv_writer(stream, EVIDENCE_FIELDS)
+        for node, chrom in sorted(links, key=lambda k: (natural(k[0]), natural(k[1]))):
+            values = links[node, chrom]
+            (ref, left, right), phased = selected[node]
+            used = set()
+
+            def emit(a, b, match=None):
+                cells = [node, ref, chrom]
+                for side, target, pair in (("left", left, a), ("right", right, b)):
+                    if not pair:
+                        cells.extend((target, "NA", "NA"))
+                        continue
+                    key = side, tuple(sorted(pair))
+                    used.add(key)
+                    label = json.dumps(pair, ensure_ascii=False) if any("," in c or "[" in c for c in pair) else ",".join(pair)
+                    cells.extend((target, label, values[key]))
+                size = match.size if match else 0
+                writer.writerow((*cells, match.families if match else "NA", f"1:{size}" if size else "NA"))
+
+            for match in phased.get(chrom, ()):
+                emit(sorted(match.left_pair), sorted(match.right_pair, reverse=match.swapped), match)
+            for side, pair in values:
+                if (side, pair) not in used:
+                    emit(pair, None) if side == "left" else emit(None, pair)
+
+
+def load_evidence(path, scores):
+    """Read the panel directly, retaining links without cross-clade support."""
+    import json
+    selected, connections = {}, defaultdict(dict)
+    expected = {n for n, r in scores.items() if r["outgroup"] != "NA" or wgd_detected(r)}
+    if not path.exists() and not expected:
+        return selected, connections
+    for r in read_table(path, EVIDENCE_FIELDS):
+        node, chrom = r["branch"], r["outgroup_chromosome"]
+        trio = r["outgroup"], r["ingroup_1"], r["ingroup_2"]
+        if node not in expected or trio[0] != scores[node]["outgroup"]:
+            raise InputError(f"Unexpected branch or outgroup in {path}: {node}")
+        chosen, phased = selected.setdefault(node, (trio, defaultdict(list)))
+        if chosen != trio:
+            raise InputError(f"Inconsistent species in {path}: {node}")
+        shared = r["shared_orthogroups"] != "NA"
+        independent = scores[node]["WGD_assessment"] == ASSESSMENTS["independent_threshold_met"]
+        level = (3 if independent else 2) if shared else 1
+        pairs = []
+        for i, side in enumerate(("left", "right"), 1):
+            if trio[i] not in scores[node][side + "_species"].split(","):
+                raise InputError(f"Incorrect daughter clade in {path}: {trio[i]}")
+            label = r[f"chromosome_pair_{i}"]
+            if label == "NA" and not shared:
+                continue
+            pair = json.loads(label) if label.startswith("[") else label.split(",")
+            if len(pair) != 2 or len(set(pair)) != 2:
+                raise InputError(f"Invalid chromosome pair in {path}: {label}")
+            pairs.append(frozenset(pair))
+            for c in pair:
+                key = (side, chrom, c)
+                connections[node][key] = max(level, connections[node].get(key, 0))
+        if shared:
+            ratio = r["chromosome_correspondence"]
+            size = 0 if ratio == "NA" else int(ratio.removeprefix("1:"))
+            phased[chrom].append(PhaseMatch(*pairs, int(r["shared_orthogroups"]), independent, size))
+    if set(selected) != expected:
+        raise InputError(f"Missing chromosome evidence in {path}")
+    for node, (_, groups) in selected.items():
+        if not wgd_detected(scores[node]):
+            continue
+        sizes = []
+        for chrom, matches in groups.items():
+            n = matches[0].size
+            if n < 2 or any(m.size != n for m in matches):
+                raise InputError(f"Inconsistent chromosome correspondence at {node}, {chrom}.")
+            for pairs in ([m.left_pair for m in matches], [m.right_pair for m in matches]):
+                if len(set(pairs)) != n*(n-1)//2 or len(set().union(*pairs)) != n:
+                    raise InputError(f"Incomplete chromosome correspondence at {node}, {chrom}.")
+            sizes.append(n)
+        if (not sizes or f"1:{max(sizes)}" != scores[node]["chromosome_correspondence"]
+                or str(sizes.count(max(sizes))) != scores[node]["supporting_outgroup_chromosomes"]):
+            raise InputError(f"Chromosome evidence disagrees with the summary at {node}.")
+    return selected, connections
+
+
+def prepare_chromosomes(stage, paths, scores):
+    if any("WGD_assessment" in r for r in scores.values()):
+        selected, connections = load_evidence(paths.root / "chromosome_correspondences.tsv", scores)
+    else:
+        selected = select_panels(paths, scores)
+        links = paths.root / "chromosome_correspondences.tsv"
+        if not links.exists():
+            links = paths.chromosome_table("links")
+        connections = chromosome_links(links, selected) if selected else {}
     species_names = {species for trio, _ in selected.values() for species in trio}
-    labels = genome_labels(paths, species_names, opts.genome_labels)
-    mapped = defaultdict(set)
-    if opts.all_chromosomes:
-        for row in read_table(chromosomes, ("species", "chromosome")):
-            if row["species"] in species_names:
-                mapped[row["species"]].add(row["chromosome"])
+    labels = {species: species for species in species_names}
     messages = {}
     for node, (trio, shared) in selected.items():
         name = f"chromosome_correspondence_{node}"
-        try:
-            messages[name] = write_chromosome_panel(stage / name, node, trio, shared,
-                                                    connections[node], labels, mapped)
-        except FigureUnavailable as exc:
-            if opts.node:
-                raise
-            print(f"awgds plot: skipping {node}: {exc}", file=sys.stderr)
-    if not messages:
-        raise FigureUnavailable("No drawable chromosome panel for the selected branches.")
+        messages[name] = write_chromosome_panel(stage / name, node, trio, shared, connections[node], labels, {})
     return messages
 
 
@@ -483,10 +384,12 @@ def write_chromosome_panel(folder, node, trio, phased, connections, labels, mapp
         levels[side][target_chr] = max(levels[side][target_chr], level)
     folder.mkdir()
     with open_text(folder / "chromosomes.tsv", "w") as f:
-        out = tsv_writer(f, ("row", "genome_label", "chromosome", "level"))
+        out = tsv_writer(f, ("row", "genome_label", "chromosome", "level", "pattern"))
         for side, species in rows:
-            out.writerows((side, labels[species], chrom, levels[side][chrom])
-                          for chrom in sorted(groups[side], key=natural))
+            for chrom in sorted(groups[side], key=natural):
+                matches = phased.get(chrom, ()) if side == "reference" else ()
+                n = max((m.size for m in matches), default=0)
+                out.writerow((side, labels[species], chrom, levels[side][chrom], f"1:{n}" if n else ""))
     with open_text(folder / "links.tsv", "w") as f:
         tsv_writer(f, ("side", "ref", "target", "level")).writerows((*key, level)
                 for key, level in sorted(connections.items()))
@@ -528,37 +431,28 @@ def publish_figures(root, files):
 def plot_main(argv):
     p = parser()
     opts = p.parse_args(argv)
-    opts.rooting = opts.rooting or ("outgroup" if opts.outgroup else "midpoint")
-    if bool(opts.outgroup) != (opts.rooting == "outgroup"):
-        p.error("--outgroup and outgroup rooting must be used together.")
     try:
-        paths, report = completed_run(opts.run.expanduser().resolve())
-        scores = {row["node"]: row for row in read_table(paths.summary, ("node", "recommended", "adi_raw"))}
-        jobs = (("tree", prepare_tree), ("chromosomes", prepare_chromosomes))
-        messages = {}
+        paths = RunPaths(opts.run.expanduser().resolve())
+        tree, scores = load_results(opts.orthofinder.expanduser().resolve(), paths.summary)
+        rscript = executable("Rscript")
         with TemporaryDirectory(prefix=".awgds-plot-", dir=paths.root) as scratch:
             stage = Path(scratch)
-            for option, prepare in jobs:
-                if opts.figure not in {"both", option}:
-                    continue
-                try:
-                    messages.update(prepare(stage, paths, report, scores, opts))
-                except FigureUnavailable as exc:
-                    if opts.figure != "both" or (option == "tree" and (opts.clock or opts.source_run)) or (
-                            option == "chromosomes" and opts.node):
-                        raise
-                    print(f"awgds plot: skipping {option}: {exc}", file=sys.stderr)
-            if not messages:
-                raise InputError("Neither plot has the required saved inputs.")
-            rscript = executable(opts.rscript)
+            messages = prepare_tree(stage, tree, scores)
+            messages.update(prepare_chromosomes(stage, paths, scores))
             renderer = Path(__file__).with_name("figures.R")
-            subprocess.run([rscript, "--vanilla", str(renderer), str(stage), *messages], check=True)
+            process = subprocess.run([rscript, "--vanilla", str(renderer), str(stage), *messages],
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            # Some builds print a font cache notice without a trailing newline.
+            notice = ("systemfonts and textshaping have been compiled with different versions of Freetype. "
+                      "Because of this, textshaping will not use the font cache provided by systemfonts")
+            diagnostics = process.stdout if process.returncode else process.stdout.replace(notice, "")
+            if diagnostics.strip():
+                print(diagnostics.rstrip(), file=sys.stderr)
+            process.check_returncode()
             filenames = [stage / f"{name}.{suffix}" for name in messages for suffix in ("svg", "pdf")]
             if not all(file.is_file() and file.stat().st_size for file in filenames):
                 raise InputError("R did not produce both requested vector formats.")
             output = publish_figures(paths.root, filenames)
-        for message in messages.values():
-            print(message)
         print(f"Figures: {output}")
         return 0
     except KeyboardInterrupt:

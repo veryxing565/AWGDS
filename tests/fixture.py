@@ -64,8 +64,6 @@ def fixture(root):
             events.append(f"{group}\t{node}\tn0\t1.0\tNon-Terminal\t{g1}\t{g2}")
     for s in SPECIES:
         zipped = ".gz" if s == SPECIES[0] else ""
-        write(root / "genomes" / f"{s}.softmasked.fna{zipped}",
-              "".join(f">{r} additional information\n{''.join(chunks)}\n" for r, chunks in genomes[s].items()))
         write(root / "gff" / f"{s}.longest.gff3{zipped}", "##gff-version 3\n" + "\n".join(gffs[s]) + "\n")
     results = root / "fixture_orthofinder"
     prefix = "Orthogroup\t" + "\t".join(SPECIES)
@@ -74,11 +72,6 @@ def fixture(root):
     write(results / "Species_Tree/SpeciesTree_rooted_node_labels.txt", LABELLED + "\n")
     write(results / "Gene_Duplication_Events/Duplications.tsv",
           "Orthogroup\tSpecies Tree Node\tGene Tree Node\tSupport\tType\tGenes 1\tGenes 2\n" + "\n".join(events) + "\n")
-    write(root / "fixed.nwk", LABELLED + "\n")
-    write(root / "divergence.txt", "species_a\tspecies_b\tmin_mya\tmax_mya\tsource\n"
-          "Taxon_A\tTaxon_H\t17\t26\tSynthetic calibration\n"
-          "Taxon_A\tTaxon_D\t7\t14\tSynthetic calibration\n"
-          "Taxon_E\tTaxon_H\t7\t14\tSynthetic calibration\n")
     return results
 
 

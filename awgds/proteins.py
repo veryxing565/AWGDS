@@ -1,14 +1,11 @@
-"""Translate GFF3 coding sequences and retain their identifiers and coordinates."""
+"""Index annotated CDS identifiers and coordinates."""
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import cached_property
-from pathlib import Path
+import re
 from urllib.parse import unquote
 
-from Bio import SeqIO
-from Bio.Data import CodonTable
-from Bio.Seq import Seq
 
 from .io import InputError, LOG, open_text, tsv_writer
 
@@ -20,7 +17,6 @@ class Segment:
     end: int
     strand: str
     phase: int | None
-    table: str
 
 
 @dataclass
@@ -31,7 +27,6 @@ class Model:
     protein_id: str
     aliases: frozenset
     segments: tuple
-    translation: str = ""
 
     @cached_property
     def seqid(self):
@@ -67,14 +62,15 @@ def first(fields, *keys):
     return next((fields[k][0] for k in keys if fields.get(k)), "")
 
 
-def valid_protein_id(value):
-    return bool(value) and not any(c.isspace() or c in ",;()[]:'\"=" for c in value)
-
-
-def parse_gff(path, default_table):
+def parse_gff(path, replicons, chromosomes):
     features, coding = {}, []
     with open_text(path) as stream:
         for number, line in enumerate(stream, 1):
+            if line.startswith(("##sequence-region ", "##sequence-region\t")):
+                directive = line.split()
+                if len(directive) != 4:
+                    raise InputError(f"{path}:{number}: malformed sequence-region directive.")
+                replicons.add(unquote(directive[1]))
             if line.startswith("##FASTA"):
                 break
             if not line.strip() or line.startswith("#"):
@@ -83,7 +79,16 @@ def parse_gff(path, default_table):
             if len(parts) != 9:
                 raise InputError(f"{path}:{number}: expected 9 GFF3 columns.")
             seqid, _, kind, start, end, _, strand, phase, raw = parts
-            if kind in {"exon", "region", "match", "match_part"}:
+            name = unquote(seqid)
+            replicons.add(name)
+            if kind in {"region", "chromosome"}:
+                meta = attributes(raw, path, number)
+                label = first(meta, "chromosome")
+                if kind == "chromosome" or (label and first(meta, "genome").lower() == "chromosome"):
+                    if not first(meta, "organelle") and label.lower() not in {"unknown", "unplaced", "un", "mt", "m", "na", "."}:
+                        chromosomes[name] = label or name
+                continue
+            if kind in {"exon", "match", "match_part"}:
                 continue
             fields = attributes(raw, path, number)
             feature_id = first(fields, "ID")
@@ -95,8 +100,7 @@ def parse_gff(path, default_table):
                         raise ValueError
                 except ValueError as exc:
                     raise InputError(f"{path}:{number}: invalid CDS coordinates, strand or phase.") from exc
-                coding.append((Segment(unquote(seqid), begin, stop, strand, offset,
-                                       first(fields, "transl_table") or str(default_table)), fields))
+                coding.append((Segment(unquote(seqid), begin, stop, strand, offset), fields))
             elif feature_id:
                 if feature_id in features and features[feature_id] != (kind, fields):
                     # Some discontinuous non-coding features share an ID. Only the attributes
@@ -107,7 +111,7 @@ def parse_gff(path, default_table):
                 else:
                     features[feature_id] = (kind, fields)
     if not coding:
-        raise InputError(f"{path}: no CDS features. A gene-only annotation cannot produce proteins.")
+        raise InputError(f"{path}: no CDS features. CDS features are required to map protein IDs.")
 
     grouped = defaultdict(list)
     for piece, fields in coding:
@@ -149,53 +153,16 @@ def parse_gff(path, default_table):
     return models
 
 
-def translate(model, chromosome, min_aa):
-    parts = model.segments
-    if len({(p.seqid, p.strand, p.table) for p in parts}) != 1:
-        return "", "mixed_sequences_strands_or_codes"
-    if any(p.phase is None for p in parts):
-        return "", "missing_phase"
-    pieces, coding_bases = [], 0
-    previous = None
-    for index, segment in enumerate(parts):
-        if segment.end > len(chromosome):
-            raise InputError(f"{segment.seqid}:{segment.start}-{segment.end}: CDS lies outside FASTA sequence.")
-        if previous and ((segment.start <= previous.end) if model.strand == "+"
-                         else (segment.end >= previous.start)):
-            return "", "overlapping_cds_parts"
-        if index and segment.phase != (-coding_bases) % 3:
-            return "", "inconsistent_phase"
-        piece = chromosome[segment.start-1:segment.end]
-        if model.strand == "-":
-            piece = piece.reverse_complement()
-        if not index:
-            piece = piece[segment.phase:]
-        pieces.append(str(piece))
-        coding_bases += len(piece)
-        previous = segment
-    seq = "".join(pieces).upper().replace("U", "T")
-    seq = seq[:len(seq) - len(seq) % 3]
-    try:
-        protein = str(Seq(seq).translate(table=int(parts[0].table))).removesuffix("*")
-    except (CodonTable.TranslationError, ValueError, KeyError):
-        return "", "invalid_codon_or_code"
-    if "*" in protein:
-        return "", "internal_stop"
-    if len(protein) < min_aa:
-        return "", "short_protein"
-    return protein, ""
-
-
 class Proteome:
-    def __init__(self, species, genome, annotation, code, min_aa, sequences=True):
+    def __init__(self, species, annotation):
         self.species = species
-        self.genome = genome
         self.gff = annotation
-        self.models = parse_gff(annotation, code)
+        self.replicons = set()
+        self.chromosomes = {}
+        self.models = parse_gff(annotation, self.replicons, self.chromosomes)
         self.aliases = defaultdict(list)
         self.preferred = defaultdict(list)
         self.by_seqid = defaultdict(list)
-        self.replicons = {}
         self.rejected = Counter()
         for model in self.models:
             if len({(part.seqid, part.strand) for part in model.segments}) == 1:
@@ -207,107 +174,41 @@ class Proteome:
                 self.aliases[name].append(model)
             for name in {model.transcript, model.protein_id, model.target} - {""}:
                 self.preferred[name].append(model)
-        def check_record(seqid, length, sequence=None):
-            if seqid in self.replicons:
-                raise InputError(f"{genome}: duplicate FASTA sequence ID {seqid!r}.")
-            self.replicons[seqid] = length
-            for model in self.by_seqid.get(seqid, ()):
-                if model.end > length:
-                    raise InputError(f"{annotation}: CDS {model.target!r} extends beyond "
-                                     f"{seqid!r} in {genome.name}.")
-                if sequence is not None:
-                    model.translation, failure = translate(model, sequence, min_aa)
-                    if failure:
-                        self.rejected[failure] += 1
-
-        index = Path(str(genome) + ".fai")
-        use_index = (not sequences and genome.suffix.lower() != ".gz" and index.is_file() and
-                     index.stat().st_mtime >= genome.stat().st_mtime)
-        if use_index:
-            with open_text(index) as f:
-                for number, line in enumerate(f, 1):
-                    fields = line.rstrip("\r\n").split("\t")
-                    try:
-                        if len(fields) != 5 or not fields[0] or int(fields[1]) < 0:
-                            raise ValueError
-                        length = int(fields[1])
-                    except ValueError as exc:
-                        raise InputError(f"{index}:{number}: malformed FASTA index.") from exc
-                    check_record(fields[0], length)
-        else:
-            with open_text(genome) as stream:
-                for record in SeqIO.parse(stream, "fasta"):
-                    check_record(record.id, len(record), record.seq if sequences else None)
-        if not self.replicons:
-            raise InputError(f"{genome}: no FASTA sequences or index records.")
-        missing = sorted(self.by_seqid.keys() - self.replicons.keys())
-        if missing:
-            raise InputError(f"{annotation}: GFF CDS seqid not present in {genome.name}: "
-                             f"{', '.join(missing[:8])}. Match GFF column 1 to the FASTA first token.")
-        self.primary = {}
-        for m in self.models:
-            if m.translation and (m.gene not in self.primary or
-                                  (-len(m.translation), m.transcript, m.target) <
-                                  (-len(self.primary[m.gene].translation),
-                                   self.primary[m.gene].transcript, self.primary[m.gene].target)):
-                self.primary[m.gene] = m
-        if sequences and not self.primary:
-            raise InputError(f"{species}: no usable translated proteins. Check CDS phase/genetic code "
-                             f"({dict(self.rejected)}).")
 
     def locate(self, gene_id):
         matches = self.preferred.get(gene_id) or self.aliases.get(gene_id, [])
         if not matches:
             return None
-        if len(matches) == 1:
+        if len({(m.gene, m.seqid, m.start, m.end, m.strand) for m in matches}) == 1:
             return matches[0]
-        # A reused protein may be named by its gene. Pick the documented longest isoform
-        # only if all matches belong to the same locus, never across loci.
-        if len({m.gene for m in matches}) == 1:
-            gene = matches[0].gene
-            chosen = self.primary.get(gene)
-            if chosen is not None and chosen in matches:
-                return chosen
-            if len({(m.seqid, m.start, m.end, m.strand) for m in matches}) == 1:
-                return matches[0]
         raise InputError(f"{self.species}: GFF identifier {gene_id!r} matches multiple CDS models. "
-                         "Use unique transcript/protein IDs or --gene-id-map.")
-
-    def write_fasta(self, path, id_kind, prefix_ids=False):
-        selected = {}
-        with path.open("w", encoding="utf-8", newline="\n") as fasta:
-            for model in sorted(self.primary.values(), key=lambda m: (m.seqid, m.start, m.transcript)):
-                requested = {"gene": model.gene, "protein": model.protein_id or model.transcript,
-                             "transcript": model.transcript}[id_kind]
-                if not valid_protein_id(requested):
-                    raise InputError(f"{self.gff}: protein ID {requested!r} is unsafe for a gene tree.")
-                if prefix_ids:
-                    requested = f"{self.species}_{requested}"
-                if requested in selected:
-                    raise InputError(f"{self.gff}: duplicate output protein ID {requested!r}. "
-                                     "Choose another --protein-id scheme.")
-                selected[requested] = model
-                fasta.write(f">{requested}\n{model.translation}\n")
-        return selected
+                         "Use unique transcript/protein IDs that match the OrthoFinder proteins.")
 
 
-def extract(inputs, folder, table, min_aa, id_kind, sequences=True, write_proteins=True, prefix_ids=False):
-    if write_proteins:
-        folder.mkdir(parents=True, exist_ok=True)
+def extract(inputs, folder):
     genomes = {}
-    with (folder.parent / "extraction.tsv").open("w", encoding="utf-8", newline="") as stream:
-        out = tsv_writer(stream, ("species", "genome", "annotation", "cds_models",
-                                  "primary_proteins", "rejected_models"))
-        for i, (species, (genome, annotation)) in enumerate(inputs.items(), 1):
-            LOG.info("Reading %s CDS annotations (%d/%d): %s",
-                     "and translating" if sequences else "without translation", i, len(inputs), species)
-            p = Proteome(species, genome, annotation, table, min_aa, sequences)
-            if write_proteins:
-                p.write_fasta(folder / f"{species}.faa", id_kind, prefix_ids)
-            genomes[species] = p
-            summary = ",".join(f"{k}={v}" for k, v in sorted(p.rejected.items()))
-            out.writerow((species, genome, annotation, len(p.models), len(p.primary), summary))
-            if summary:
-                LOG.warning("%s: %s (see extraction.tsv)", species, summary)
+    with open_text(folder / "extraction.tsv", "w") as stream:
+        out = tsv_writer(stream, ("species", "annotation", "cds_models", "cds_sequences", "rejected_models"))
+        for species, annotation in inputs.items():
+            LOG.info("Reading CDS coordinates: %s", species)
+            genome = Proteome(species, annotation)
+            genomes[species] = genome
+            out.writerow((species, annotation, len(genome.models), len(genome.by_seqid), sum(genome.rejected.values())))
     return genomes
 
+
+def inferred_chromosomes(genomes):
+    mapping = {}
+    for species, genome in genomes.items():
+        labels = dict(genome.chromosomes)
+        for seqid in genome.by_seqid:
+            if seqid in labels:
+                continue
+            if re.fullmatch(r"chr(?:omosome)?[_-]?(?:[0-9]+|X|Y|Z|W)", seqid, re.I):
+                labels[seqid] = seqid
+            elif not re.match(r"^(?:scaffold|contig|chrUn|NW_|NT_|chrM(?:T)?$|MT$|mitochond|chloroplast)", seqid, re.I):
+                raise InputError(f"{species}: unclear chromosome ID {seqid!r}. Provide --chromosome-info with the chromosome list.")
+        if not labels.keys() & genome.by_seqid.keys() or len(set(labels.values())) != len(labels):
+            raise InputError(f"{species}: missing or ambiguous chromosome labels. Provide --chromosome-info.")
+        mapping[species] = labels
+    return mapping

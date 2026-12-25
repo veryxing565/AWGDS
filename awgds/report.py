@@ -1,8 +1,9 @@
 """Run layout and the unified, one-row-per-branch result table."""
 
 import csv
+import shutil
 
-from .io import InputError, open_text, tsv_writer
+from .io import InputError, open_text, read_table, tsv_writer
 
 
 OUTPUT_LAYOUT = 3
@@ -45,7 +46,6 @@ class RunPaths:
         self.logs = root / "logs"
         self.work = root / "work"
         self.inputs = root if legacy else self.work / "inputs"
-        self.orthofinder = self.work / "orthofinder"
         self.trees = root if legacy else self.work / "trees"
         self.similarity = self.work / "similarity"
         self.branches = root if legacy else self.work / "branches"
@@ -75,6 +75,8 @@ class RunPaths:
         return {kind: path.relative_to(self.root).as_posix()
                 for kind, path in indicators.items() if path.exists()}
 
+
+PATTERN_FIELDS = ("shared_multiplicity", "multiplicity_support")
 
 WGD_FIELDS = (
     "result", "diagnostic", "significant_correspondences", "independent_reference",
@@ -122,7 +124,7 @@ def read_scores(path):
         fields = reader.fieldnames or []
         if not {"node", "recommended"} <= set(fields) or len(fields) != len(set(fields)):
             raise InputError(f"{path}: expected unique columns including node and recommended.")
-        columns = tuple(k for k in fields if not k.startswith("wgd_"))
+        columns = tuple(k for k in fields if k not in PATTERN_FIELDS and not k.startswith("wgd_"))
         seen, rows = set(), []
         for row in reader:
             if None in row or any(row[k] is None for k in fields) or not row["node"] or row["node"] in seen:
@@ -137,7 +139,7 @@ def write_summary(path, columns, rows, validation=None, awaiting="pending"):
     validated = {} if validation is None else validation
     temp = path.with_name(f".{path.name}.tmp")
     with open_text(temp, "w") as stream:
-        out = tsv_writer(stream, (*columns, *(f"wgd_{key}" for key in WGD_FIELDS)))
+        out = tsv_writer(stream, (*columns, *(f"wgd_{key}" for key in WGD_FIELDS), *PATTERN_FIELDS))
         for row in rows:
             evidence = validated.get(row["node"])
             if evidence is None:
@@ -145,5 +147,67 @@ def write_summary(path, columns, rows, validation=None, awaiting="pending"):
                 evidence = {"status": status}
             result, diagnostic = wgd_outcome(evidence)
             evidence = {**evidence, "result": result, "diagnostic": diagnostic}
-            out.writerow((*[row[k] for k in columns], *[evidence.get(k, "NA") for k in WGD_FIELDS]))
+            out.writerow((*[row[k] for k in columns], *[evidence.get(k, "NA") for k in WGD_FIELDS + PATTERN_FIELDS]))
     temp.replace(path)
+
+CORE_FIELDS = ("branch", "daughter_clades", "branch_length", "ADI", "ADI_threshold",
+               "WGD_assessment", "outgroup", "chromosome_correspondence",
+               "supporting_outgroup_chromosomes")
+
+EVIDENCE_FIELDS = ("branch", "outgroup", "outgroup_chromosome",
+                   "ingroup_1", "chromosome_pair_1", "adjusted_P_1",
+                   "ingroup_2", "chromosome_pair_2", "adjusted_P_2",
+                   "shared_orthogroups", "chromosome_correspondence")
+
+ASSESSMENTS = {
+    "shared_threshold_met": "Candidate WGD",
+    "independent_threshold_met": "Candidate WGD (independent)",
+    "ancestral_signal": "Consistent with ancestral WGD",
+    "nested_signal_unresolved": "Independent WGD unresolved",
+    "adi_not_scored": "Not tested (ADI unavailable)",
+    "adi_below_threshold": "Not tested (ADI at or below threshold)",
+    "validation_disabled": "Not tested (chromosome testing disabled)",
+    "validation_pending": "Pending",
+    "unusable_input": "Insufficient chromosome data",
+    "no_eligible_comparison": "No eligible comparison",
+    "one_sided_coverage": "Only one daughter clade assessed",
+    "no_significant_correspondence": "No significant chromosome correspondence",
+    "shared_below_threshold": "Insufficient shared macrosynteny",
+}
+
+
+def publish_core(paths, output):
+    """Write the branch table and only the evidence needed for the figures."""
+    from .plotting import select_panels, write_evidence
+    output.mkdir()
+    with open_text(paths.summary) as source:
+        scores = {r["node"]: r for r in csv.DictReader(source, delimiter="\t")}
+    selected = select_panels(paths, scores)
+    # Use immediate child labels in place of repeated full species lists.
+    clades = {frozenset(r["left_species"].split(",") + r["right_species"].split(",")): node
+              for node, r in scores.items()}
+    def daughter(tips):
+        return clades[frozenset(tips.split(","))] if "," in tips else tips
+
+    with open_text(output / "summary.tsv", "w") as target:
+        writer = tsv_writer(target, CORE_FIELDS)
+        for node, row in scores.items():
+            children = ",".join(daughter(row[k]) for k in ("left_species", "right_species"))
+            diagnostic = row["wgd_diagnostic"]
+            assessment = ASSESSMENTS[diagnostic]
+            if diagnostic == "ancestral_signal":
+                assessment += " (" + row["wgd_ancestor_nodes"] + ")"
+            if diagnostic == "shared_below_threshold":
+                if row["wgd_best_reference"] not in ("", "NA"):
+                    assessment += " ({} of {} chromosomes in {})".format(
+                        row["wgd_shared_reference_chromosomes"], row["wgd_testable_reference_chromosomes"],
+                        row["wgd_best_reference"])
+            outgroup = selected[node][0][0] if node in selected else "NA"
+            writer.writerow((node, children, row["branch_length"], row["adi_raw"], row["adi_cutoff"],
+                             assessment, outgroup, *(row[k] for k in PATTERN_FIELDS)))
+    if selected:
+        write_evidence(paths, selected, output / "chromosome_correspondences.tsv")
+    # Preserve the separate analysis only when explicitly requested.
+    matched = paths.chromosome_table("matched")
+    if matched.is_file():
+        shutil.copyfile(matched, output / matched.name)

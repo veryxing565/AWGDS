@@ -15,7 +15,7 @@ palette <- c(ink = "#23354C", muted = "#4F6174", rule = "#CDD7E1", edge = "#7B87
              red = "#B6384D", blue = "#285F9F", grey = "#DDE4EB",
              pale_blue = "#91B2D3", pale_red = "#D996A1")
 edge_colors <- c(wgd = palette[["red"]], candidate = palette[["blue"]])
-edge_names <- c(wgd = "WGD candidate", candidate = "ADI candidate")
+edge_names <- c(wgd = "Candidate WGD", candidate = "Above ADI threshold")
 native <- function(x) unit(x, "native")
 label <- function(x, y, value, size = 9, color = palette[["ink"]], align = "left", face = "plain") {
   grid.text(value, native(x), native(y), just = align,
@@ -57,7 +57,6 @@ formats <- function(name, width, height, draw) {
 
 plot_tree <- function() {
   tree <- inputs("tree")
-  info <- inputs("tree_info")
   n <- nrow(tree)
   parent <- match(tree$parent, tree$node)
   tips <- which(nzchar(tree$tip))
@@ -71,113 +70,50 @@ plot_tree <- function() {
                rep(1, length(groups)), ifelse(groups == "wgd", 2.6, 1.8))
   }
   marked <- which(nzchar(tree$label))
-  node_text <- ifelse(nzchar(tree$age), paste(tree$label, tree$age, sep = "   /   "), tree$label)
+  node_text <- tree$label
+  height <- max(3.15, 1.72 + 0.24 * length(tips))
+  width <- max(8.7, 6.9 + 0.060 * max(nchar(tree$tip)))
+  x <- y <- numeric(n)
+  for (i in branches) x[i] <- x[parent[i]] + edges[i]
+  y[tips] <- rev(seq_along(tips))
+  children <- split(branches, parent[branches])
+  for (i in rev(which(!nzchar(tree$tip)))) y[i] <- mean(range(y[children[[as.character(i)]]]))
+  span <- max(x)
+  x_start <- 0.63
+  x_end <- width - max(2.02, 0.27 + 0.060 * max(nchar(tree$tip)))
+  to_x <- function(t) x_start + (x_end - x_start) * t / span
+  x <- to_x(x)
+  y <- 1.12 + (height - 1.77) * (y - 1) / (length(tips) - 1)
 
-  if (info$axis != "scale") {
-    height <- max(3.15, 1.72 + 0.24 * length(tips))
-    width <- max(8.7, 6.9 + 0.060 * max(nchar(tree$tip)))
-    x <- y <- numeric(n)
-    for (i in branches) x[i] <- x[parent[i]] + edges[i]
-    y[tips] <- rev(seq_along(tips))
-    children <- split(branches, parent[branches])
-    for (i in rev(which(!nzchar(tree$tip)))) y[i] <- mean(range(y[children[[as.character(i)]]]))
-    span <- as.numeric(info$span)
-    x_start <- 0.63
-    x_end <- width - max(2.02, 0.27 + 0.060 * max(nchar(tree$tip)))
-    to_x <- function(t) x_start + (x_end - x_start) * t / span
-    x <- to_x(x)
-    y <- 1.12 + (height - 1.77) * (y - 1) / (length(tips) - 1)
-
-    draw <- function() {
-      canvas(width, height)
-      show_legend(height - 0.26)
-      for (node in names(children)) {
-        i <- as.integer(node)
-        ys <- range(y[children[[node]]])
-        line(x[i], ys[1], x[i], ys[2], palette[["edge"]], 0.9)
-      }
-      order <- c(branches[!nzchar(tree$kind[branches])], branches[nzchar(tree$kind[branches])])
-      for (i in order) line(x[parent[i]], y[i], x[i], y[i], color[i], weight[i])
-      label(x[tips] + 0.07, y[tips], gsub("_", " ", tree$tip[tips], fixed = TRUE), 9.2, face = "italic")
-      for (i in marked) {
-        center <- (x[i] + x[parent[i]]) / 2
-        tw <- text_width(node_text[i], 8.1)
-        center <- max(0.38 + tw / 2, min(center, x_end - tw / 2 + 0.05))
-        label(center, y[i] + 0.105, node_text[i], 8.1, color[i], "center")
-      }
-      ticks <- pretty(c(0, span), n = 5)
-      ticks <- ticks[ticks >= 0 & ticks <= span]
-      ages <- info$axis == "age"
-      tx <- to_x(if (ages) span - ticks else ticks)
-      line(x_start, 0.69, x_end, 0.69, palette[["edge"]], 0.8)
-      line(tx, 0.69, tx, 0.62, palette[["edge"]], 0.8)
-      label(tx, 0.49, format(ticks, trim = TRUE, scientific = FALSE), 8, palette[["muted"]], "center")
-      label((x_start + x_end) / 2, 0.25,
-            if (ages) "Age (Ma)" else "Distance from display root (Myr)",
-            9, palette[["muted"]], "center")
-      popViewport()
+  draw <- function() {
+    canvas(width, height)
+    show_legend(height - 0.26)
+    for (node in names(children)) {
+      i <- as.integer(node)
+      ys <- range(y[children[[node]]])
+      line(x[i], ys[1], x[i], ys[2], palette[["edge"]], 0.9)
     }
-  } else {
-    # Equal-angle layout. Each descendant tip occupies the same angular sector.
-    height <- max(6.8, 4.8 + 0.11 * length(tips))
-    width <- max(9.4, height + 1.5, 6.5 + 0.125 * max(nchar(tree$tip)))
-    first <- last <- numeric(n)
-    first[tips] <- last[tips] <- seq_along(tips)
-    for (i in rev(branches)) {
-      p <- parent[i]
-      first[p] <- if (first[p] == 0) first[i] else min(first[p], first[i])
-      last[p] <- max(last[p], last[i])
+    order <- c(branches[!nzchar(tree$kind[branches])], branches[nzchar(tree$kind[branches])])
+    for (i in order) line(x[parent[i]], y[i], x[i], y[i], color[i], weight[i])
+    label(x[tips] + 0.07, y[tips], gsub("_", " ", tree$tip[tips], fixed = TRUE), 9.2, face = "italic")
+    for (i in marked) {
+      center <- (x[i] + x[parent[i]]) / 2
+      tw <- text_width(node_text[i], 8.1)
+      center <- max(0.38 + tw / 2, min(center, x_end - tw / 2 + 0.05))
+      label(center, y[i] + 0.105, node_text[i], 8.1, color[i], "center")
     }
-    angle <- 2 * pi * ((first + last) / 2 - 0.43) / length(tips)
-    x <- y <- numeric(n)
-    for (i in branches) {
-      x[i] <- x[parent[i]] + edges[i] * cos(angle[i])
-      y[i] <- y[parent[i]] + edges[i] * sin(angle[i])
-    }
-    x_margin <- max(1.52, 0.23 + 0.063 * max(nchar(tree$tip)))
-    vertical_room <- height - 1.94
-    scale <- min((width - 2 * x_margin) / diff(range(x)), vertical_room / diff(range(y)))
-    x <- (x - mean(range(x))) * scale + width / 2
-    y <- (y - mean(range(y))) * scale + 0.84 + vertical_room / 2
-    display <- gsub("_", " ", tree$tip[tips], fixed = TRUE)
-    right <- cos(angle[tips]) >= 0
-    tx <- x[tips] + ifelse(right, 0.07, -0.07)
-    ty <- y[tips]
-    # Separate labels that come together where several terminal branches are short.
-    for (side in c(FALSE, TRUE)) {
-      ids <- which(right == side)
-      ids <- ids[order(ty[ids])]
-      for (j in seq_along(ids)[-1]) ty[ids[j]] <- max(ty[ids[j]], ty[ids[j - 1]] + 0.16)
-      if (length(ids)) ty[ids] <- ty[ids] - max(0, tail(ty[ids], 1) - (height - 0.64))
-    }
-    scale_ticks <- pretty(c(0, as.numeric(info$span) / 3), n = 4)
-    scale_ticks <- scale_ticks[scale_ticks > 0 & scale_ticks * scale <= width * 0.18]
-    scale_length <- if (length(scale_ticks)) max(scale_ticks) else as.numeric(info$span) / 10
-    draw <- function() {
-      canvas(width, height)
-      show_legend(height - 0.26)
-      for (i in branches) line(x[parent[i]], y[parent[i]], x[i], y[i], color[i], weight[i])
-      for (j in seq_along(tips)) {
-        if (abs(y[tips[j]] - ty[j]) > 0.01) {
-          line(x[tips[j]], y[tips[j]], tx[j], ty[j], palette[["rule"]], 0.6)
-        }
-        label(tx[j], ty[j], display[j], 8.8, align = if (right[j]) "left" else "right", face = "italic")
-      }
-      for (i in marked) {
-        mx <- mean(x[c(parent[i], i)])
-        my <- mean(y[c(parent[i], i)])
-        label(mx, my + 0.12, node_text[i], 8.1, color[i], "center")
-      }
-      x0 <- 0.46
-      x1 <- x0 + scale_length * scale
-      line(x0, 0.53, x1, 0.53, palette[["edge"]], 0.9)
-      line(c(x0, x1), 0.49, c(x0, x1), 0.57, palette[["edge"]], 0.9)
-      label((x0 + x1) / 2, 0.34, paste(format(scale_length, digits = 3), "Myr"),
-            8, palette[["muted"]], "center")
-      popViewport()
-    }
+    ticks <- pretty(c(0, span), n = 5)
+    ticks <- ticks[ticks >= 0 & ticks <= span]
+    tx <- to_x(ticks)
+    line(x_start, 0.69, x_end, 0.69, palette[["edge"]], 0.8)
+    line(tx, 0.69, tx, 0.62, palette[["edge"]], 0.8)
+    label(tx, 0.49, format(ticks, trim = TRUE, scientific = FALSE), 8, palette[["muted"]], "center")
+    label((x_start + x_end) / 2, 0.25,
+          "Distance from root (OrthoFinder branch units)",
+          9, palette[["muted"]], "center")
+    popViewport()
   }
-  formats("time_tree", width, height, draw)
+  formats("species_tree", width, height, draw)
 }
 
 plot_chromosomes <- function(panel) {
@@ -192,9 +128,14 @@ plot_chromosomes <- function(panel) {
                      "1" = "Corresponding", "0" = "No correspondence")
   height <- 5.55
   slot <- max(0.275, 0.064 + 0.059 * max(nchar(chrom$chromosome)))
+  # A pattern label belongs only to the selected reference chromosome.
+  chrom$display <- ifelse(nzchar(chrom$pattern), paste0(chrom$chromosome, "  [", chrom$pattern, "]"),
+                          chrom$chromosome)
   bar_width <- slot - 0.045
+  ref_width <- max(bar_width, 0.11 + 0.073 * max(nchar(chrom$display[chrom$row == "reference"])))
   inset <- max(2.25, 0.63 + 0.063 * max(nchar(chrom$genome_label)))
   width <- max(7.6 + 0.09 * nchar(node), inset + 0.56 + slot * max(table(chrom$row)))
+  width <- max(width, inset + 0.56 + (ref_width + 0.045) * sum(chrom$row == "reference"))
   group <- split(chrom, chrom$row)
   positions <- list()
   for (side in c("reference", "left", "right")) {
@@ -207,8 +148,9 @@ plot_chromosomes <- function(panel) {
       }, numeric(1))
       ids <- ids[order(centers, seq_along(ids))]
     }
-    start <- inset + bar_width / 2
-    end <- width - 0.38 - bar_width / 2
+    half <- if (side == "reference") ref_width / 2 else bar_width / 2
+    start <- inset + half
+    end <- width - 0.38 - half
     positions[[side]] <- setNames(if (length(ids) == 1) mean(c(start, end)) else
                                    seq(start, end, length.out = length(ids)), ids)
   }
@@ -246,9 +188,10 @@ plot_chromosomes <- function(panel) {
       data <- group[[side]]
       cx <- positions[[side]][data$chromosome]
       cy <- rows[side]
-      grid.rect(native(cx), native(cy), width = native(bar_width), height = native(0.232),
+      bw <- if (side == "reference") ref_width else bar_width
+      grid.rect(native(cx), native(cy), width = native(bw), height = native(0.232),
                 gp = gpar(fill = fills[data$level], col = NA))
-      label(cx, cy, data$chromosome, 7.9,
+      label(cx, cy, data$display, 7.9,
             ifelse(data$level %in% c("2", "3"), "white", palette[["ink"]]), "center", "bold")
       label(0.40, cy, data$genome_label[1], 10.2, face = "bold")
     }
@@ -258,5 +201,5 @@ plot_chromosomes <- function(panel) {
 }
 
 for (panel in args[-1]) {
-  if (panel == "time_tree") plot_tree() else plot_chromosomes(panel)
+  if (panel == "species_tree") plot_tree() else plot_chromosomes(panel)
 }
